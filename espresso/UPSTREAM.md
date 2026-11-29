@@ -9,6 +9,10 @@ merged upstream as `d18ed1878abb4336cb0bdcfd05265fb1216e753e`. It changes
 Espresso's dense quick-node array to grow geometrically with a per-method
 capacity bound.
 
+[Graal PR #15199](https://github.com/oracle/graal/pull/15199), merged upstream as
+`f990db37abc8547859bd467cef72f33cca8de963`, gives system modules precedence
+over extension modules in the composed finder.
+
 The [Espresso JVM license](espresso/LICENSE) is GPL version 2. Individual
 source files and bundled components carry their own license notices.
 Espressh-authored code is licensed under the repository-level MIT license.
