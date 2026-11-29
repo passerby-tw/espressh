@@ -3,6 +3,12 @@
 The source under `espresso/` was imported from
 [oracle/graal](https://github.com/oracle/graal) at tag `vm-25.5.5.0.3`,
 commit `e3cb74fceaf6ee4f50366d5ab2bbf602e464475d`.
+
+Espressh also imports [Graal PR #15200](https://github.com/oracle/graal/pull/15200),
+merged upstream as `d18ed1878abb4336cb0bdcfd05265fb1216e753e`. It changes
+Espresso's dense quick-node array to grow geometrically with a per-method
+capacity bound.
+
 The [Espresso JVM license](espresso/LICENSE) is GPL version 2. Individual
 source files and bundled components carry their own license notices.
 Espressh-authored code is licensed under the repository-level MIT license.
