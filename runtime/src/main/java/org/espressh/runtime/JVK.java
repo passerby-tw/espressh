@@ -325,10 +325,11 @@ public final class JVK implements AutoCloseable {
       Thread.currentThread().interrupt();
       throw new KernelException(ErrorCode.SOURCE_CLOSED, "Terminal creation interrupted");
     } catch (ExecutionException failure) {
+      Throwable cause = terminal.execution().diagnosticCause();
       // The execution cleanup callback may already have removed this frontend.
       frontendLost(terminal.terminal().frontendId());
       throw new KernelException(ErrorCode.START_FAILED, "Terminal-root esh initialization failed",
-          failure.getCause());
+          cause != null ? cause : failure.getCause());
     }
   }
 
