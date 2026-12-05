@@ -85,6 +85,26 @@ java -jar espressh.jar
 
 Cold startup can currently take more than 30 seconds. Initial prompt latency remains an area for improvement.
 
+### Optional Host startup cache on JDK 25
+
+Use the Host JDK's Leyden AOT cache to reuse class linking and method profiles from a training run. Start the shell with the following command, run the commands and Java applications you expect to use, then enter `exit` and confirm shutdown so the JVM can write the cache.
+
+```sh
+java --add-modules=jdk.internal.vm.ci -Xmx3g \
+  -XX:AOTCacheOutput=runtime/target/espressh.aot \
+  -jar runtime/target/espressh.jar
+```
+
+Start Espressh with the resulting cache.
+
+```sh
+java --add-modules=jdk.internal.vm.ci -Xmx3g \
+  -XX:AOTMode=on -XX:AOTCache=runtime/target/espressh.aot -Xlog:aot \
+  -jar runtime/target/espressh.jar
+```
+
+Check the startup log for `Using AOT-linked classes: true`. Use the same Host JDK build, JAR, and JVM settings for both runs. Train again after rebuilding the JAR or upgrading the Host JDK. Each new Guest still initializes its own Espresso Context.
+
 ## Docker
 
 Build the image from the repository root:
