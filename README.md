@@ -12,6 +12,8 @@ Espressh uses GraalVM Espresso to run Java applications and provides an interact
 
 **Run existing Java applications without changing their source, recompiling them, or adding a JVK API dependency.** Compatibility depends on the selected guest JDK and the Java APIs supported by Espresso.
 
+The `espressh-leyden` branch supports optional Leyden AOT caching for Host startup. Guest standard output and error use direct Espresso interop for flush, with stream bytes carried by EspressoLibs.
+
 ## How it works
 
 - **JVK** manages processes, virtual terminals, and resource lifecycles.
@@ -28,9 +30,9 @@ The build and runtime have been verified with:
 | Component | Environment |
 | --- | --- |
 | Operating system | Linux x86_64 |
-| Host JDK | GraalVM Community JDK 25.0.4.1.1 |
+| Host JDK | GraalVM Community 25.5.5.0.3 (JDK 25.0.5.0.3) |
 | Maven | 3.8.7 |
-| Espresso / Truffle SDK | 25.4.4.1.1, downloaded by Maven |
+| Maven SDK (Espresso, Truffle, and Polyglot) | 25.5.5.0.3 |
 
 Use a complete JDK and check which Java installation Maven uses:
 
@@ -39,7 +41,7 @@ java -version
 mvn -version
 ```
 
-The SDK version is pinned in [pom.xml](pom.xml). Sources target Java 17 bytecode; the complete runtime has been verified with the JDK 25 environment above, rather than JDK 17.
+The [root POM](pom.xml) pins the SDK version through `graalvm.version` and sets the Java compilation target through `maven.compiler.release` (17). Build and run the complete distribution with the JDK 25 environment above.
 
 ## Build
 
@@ -49,13 +51,11 @@ From the repository root:
 mvn clean package
 ```
 
-The first build needs network access to download Maven dependencies. The resulting executable is:
-
-```text
-runtime/target/espressh.jar
-```
+The first build needs network access to download Maven dependencies. Maven writes the executable to `runtime/target/espressh.jar`.
 
 This single JAR includes Espressh, JBox, and runtime dependencies. No separate boot JAR or dependency directory is required. **A JDK must still be installed.**
+
+The [guest-bootstrap POM](guest-bootstrap/pom.xml) extracts the Guest Polyglot API from the pinned Espresso SDK for compilation. At runtime Espresso provides that API to each Guest Context. The [runtime POM](runtime/pom.xml) assembles the executable JAR.
 
 Stop any Espressh instance using the JAR before rebuilding it, or build in a separate directory to avoid replacing a running application's JAR.
 
@@ -83,11 +83,9 @@ You can also copy the JAR to another directory and start it there:
 java -jar espressh.jar
 ```
 
-Cold startup can currently take more than 30 seconds. Initial prompt latency remains an area for improvement.
+### Optional Host startup cache
 
-### Optional Host startup cache on JDK 25
-
-Use the Host JDK's Leyden AOT cache to reuse class linking and method profiles from a training run. Start the shell with the following command, run the commands and Java applications you expect to use, then enter `exit` and confirm shutdown so the JVM can write the cache.
+Use the Host JDK's Leyden AOT cache to reuse class linking and method profiles from a training run. Run the commands below in the Host shell, from the repository root. During training, run representative commands and Java applications in `esh`, then enter `exit` and confirm shutdown so the JVM can write the cache.
 
 ```sh
 java --add-modules=jdk.internal.vm.ci -Xmx3g \
@@ -103,9 +101,11 @@ java --add-modules=jdk.internal.vm.ci -Xmx3g \
   -jar runtime/target/espressh.jar
 ```
 
-Check the startup log for `Using AOT-linked classes: true`. Use the same Host JDK build, JAR, and JVM settings for both runs. Train again after rebuilding the JAR or upgrading the Host JDK. Each new Guest still initializes its own Espresso Context.
+Check the startup log for `Using AOT-linked classes: true`. Keep `--add-modules=jdk.internal.vm.ci` in both commands for the GraalVM build listed above. Use the same Host JDK build, JAR, and JVM settings for both runs. Train again after rebuilding the JAR or upgrading the Host JDK. Each new Guest still initializes its own Espresso Context.
 
 ## Docker
+
+The [Dockerfile](Dockerfile) uses `ghcr.io/graalvm/jdk-community:25i5-25.0.5.0.3-ol9` for both stages through `GRAALVM_IMAGE`. The build stage runs `mvn -B -ntp package`. The final image contains the complete JDK and starts `/opt/espressh/espressh.jar` with `java -jar`.
 
 Build the image from the repository root:
 
@@ -129,7 +129,7 @@ docker run --rm -it --init \
 
 The container starts `esh` in `/workspace`. It runs as the `espressh` user with UID 1000; mounted files need appropriate read/write permissions for that user. Use `exit` and confirm shutdown to end the session.
 
-The [Dockerfile](Dockerfile) builds the application in a separate stage and uses the matching GraalVM Community JDK in the final image. Maven and project sources remain in the build stage. A complete JDK stays in the runtime image so that Espresso can use its standard library and the integrated JDK tools remain available.
+To use Leyden in the container, train with the same image you will run and store the cache under a writable bind mount such as `/workspace`. Override the entrypoint with `--entrypoint java` and pass the training or startup flags before `-jar /opt/espressh/espressh.jar`. Use the same container cache path in both runs.
 
 This image provides the CLI. GUI display forwarding is not configured. Keep stdin open with `-it`; closing the console input triggers Espressh's frontend-loss handling.
 
@@ -200,6 +200,8 @@ This example assumes startup from the repository root. If you started a copied `
 
 The nested entry must reference the **same physical JAR** used to start the current instance. It accepts no additional application arguments, background execution, or redirection. You can also enter `esh` directly to start a nested shell. Its `exit` command returns to the parent shell.
 
+Wait for the nested prompt before sending it commands. Input already queued for the parent stays with the parent when the foreground changes.
+
 ## Commands
 
 | Command | Purpose |
@@ -250,6 +252,7 @@ Enter `Y` or press Enter to coordinate shutdown of all JVPs and exit Espressh. E
 ## Current limitations
 
 - Espressh uses EspressoLibs in no-native mode. Some Java native APIs are not yet supported, and guests cannot create host processes.
+- The verified configuration above covers the command-line runtime. The version-gated AWT, Unix identity, Console TTY, and selected file operation adapters require their original Espresso 25.4.4.1.1 and Guest JDK 25.0.4.1.1 combination.
 - There is no host shell or native command fallback. `esh` does not implement Bash compatibility.
 - Pipes, stdin redirection, `2>&1`, `jobs` / `fg` / `bg`, `kill -9`, and arbitrary JVM options are unsupported.
 - JVPs share the host JVM's heap and GC. Per-JVP CPU and memory usage is currently unavailable. Espressh does not provide hard resource isolation or a security sandbox for untrusted code.

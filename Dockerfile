@@ -1,4 +1,4 @@
-ARG GRAALVM_IMAGE=ghcr.io/graalvm/jdk-community:25i4-25.0.4.1.1-ol9
+ARG GRAALVM_IMAGE=ghcr.io/graalvm/jdk-community:25i5-25.0.5.0.3-ol9
 
 FROM ${GRAALVM_IMAGE} AS build
 
