@@ -57,6 +57,10 @@ public final class VirtualTerminalService {
       foreground.add(rootPid);
       this.size = size;
     }
+
+    void updateInputForeground() {
+      if (channels != null) channels.setForeground(foreground.get(foreground.size() - 1));
+    }
   }
 
   private final Map<Long, State> terminals = new LinkedHashMap<>();
@@ -113,7 +117,9 @@ public final class VirtualTerminalService {
       int inputCapacity) {
     TerminalChannels channels = new TerminalChannels(out, err, inputCapacity);
     Terminal terminal = attach(rootPid, hostConsole, size);
-    state(terminal.id()).channels = channels;
+    State s = state(terminal.id());
+    s.channels = channels;
+    s.updateInputForeground();
     return terminal;
   }
 
@@ -121,7 +127,9 @@ public final class VirtualTerminalService {
   public synchronized Terminal attach(long rootPid, Size size, int capacity) {
     TerminalChannels channels = new TerminalChannels(capacity);
     Terminal terminal = attach(rootPid, false, size);
-    state(terminal.id()).channels = channels;
+    State s = state(terminal.id());
+    s.channels = channels;
+    s.updateInputForeground();
     return terminal;
   }
 
@@ -161,11 +169,8 @@ public final class VirtualTerminalService {
     return s.channels.endpoint(pid);
   }
 
-  /**
-   * Frontend input routes to the foreground snapshot; blocking pipe write is outside the VTS lock.
-   */
+  /** Queue input at the terminal; the foreground snapshot is only for display echo. */
   public void input(long frontendId, byte[] bytes) throws java.io.IOException {
-    java.io.OutputStream input;
     TerminalChannels channels;
     boolean echo;
     long pid;
@@ -180,11 +185,10 @@ public final class VirtualTerminalService {
       channels = s.channels;
       echo = !s.terminal.hostConsole();
       pid = s.foreground.get(s.foreground.size() - 1);
-      input = channels.input(pid);
     }
     byte[] snapshot = bytes.clone();
     if (echo) channels.echo(pid, snapshot);
-    input.write(snapshot);
+    channels.writeInput(snapshot);
   }
 
   /** Transport EOF only; not a Ctrl-D or esh exit key binding. */
@@ -218,6 +222,7 @@ public final class VirtualTerminalService {
       throw new KernelException(ErrorCode.INVALID_STATE, "Not the foreground child");
     }
     s.foreground.remove(s.foreground.size() - 1);
+    s.updateInputForeground();
     return true;
   }
 
@@ -245,6 +250,7 @@ public final class VirtualTerminalService {
       throw new KernelException(ErrorCode.INVALID_STATE, "Invalid foreground transition");
     }
     s.foreground.add(childPid);
+    s.updateInputForeground();
   }
 
   public synchronized void childFinished(long terminalId, long childPid) {
@@ -256,6 +262,7 @@ public final class VirtualTerminalService {
       throw new KernelException(ErrorCode.INVALID_STATE, "Not the foreground child");
     }
     s.foreground.remove(s.foreground.size() - 1);
+    s.updateInputForeground();
   }
 
   public void interrupt(long frontendId) {

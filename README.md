@@ -131,7 +131,7 @@ The container starts `esh` in `/workspace`. It runs as the `espressh` user with 
 
 To use Leyden in the container, train with the same image you will run and store the cache under a writable bind mount such as `/workspace`. Override the entrypoint with `--entrypoint java` and pass the training or startup flags before `-jar /opt/espressh/espressh.jar`. Use the same container cache path in both runs.
 
-This image provides the CLI. GUI display forwarding is not configured. Keep stdin open with `-it`; closing the console input triggers Espressh's frontend-loss handling.
+This image provides the CLI. GUI display forwarding is not configured. Use `-it` for an interactive terminal. Piped stdin reaches EOF after its queued bytes are read.
 
 ## Run Java applications
 
@@ -200,7 +200,7 @@ This example assumes startup from the repository root. If you started a copied `
 
 The nested entry must reference the **same physical JAR** used to start the current instance. It accepts no additional application arguments, background execution, or redirection. You can also enter `esh` directly to start a nested shell. Its `exit` command returns to the parent shell.
 
-Wait for the nested prompt before sending it commands. Input already queued for the parent stays with the parent when the foreground changes.
+Unread input stays in the terminal queue when the foreground changes. Each `esh` reads one command line at a time, so a nested shell can read the remaining lines from the same input stream.
 
 ## Commands
 

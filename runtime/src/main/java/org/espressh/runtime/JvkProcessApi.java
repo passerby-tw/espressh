@@ -397,12 +397,18 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
               nested ? vts.processIo(terminal, child.pid())
                   : ProcessIo.background(output.out(), output.err()), childApi);
           var restored = nested ? execution.cleanupCompletion().whenComplete((unused, failure) -> {
-            if (failure == null) vts.foregroundCompleted(terminal, child.pid());
+            if (failure == null) {
+              vts.releaseProcessIo(terminal, child.pid());
+              vts.foregroundCompleted(terminal, child.pid());
+            }
           }) : execution.cleanupCompletion();
           children.put(child.pid(), restored);
           return child.pid();
         } catch (RuntimeException failure) {
-          if (foreground) vts.foregroundCompleted(terminal, child.pid());
+          if (foreground) {
+            vts.releaseProcessIo(terminal, child.pid());
+            vts.foregroundCompleted(terminal, child.pid());
+          }
           if (!child.state().terminal()) {
             child.requestStop();
             child.confirm(ProcessOutcome.failed(ErrorCode.START_FAILED, "Managed start failed"));

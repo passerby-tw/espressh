@@ -55,8 +55,11 @@ public final class BytePipe implements AutoCloseable {
         @Override public void write(byte[] b,int off,int len) throws IOException { writeBytes(b,off,len); }
         @Override public void close() { synchronized(BytePipe.this) { writerClosed=true; BytePipe.this.notifyAll(); } }
     };
-    synchronized void resetForInterrupt() throws IOException {
-        writable();head=0;size=1;bytes[0]=3;notifyAll();
+    synchronized void discardPending() throws IOException {
+        writable();
+        head = 0;
+        size = 0;
+        notifyAll();
     }
     /** Out-of-band, invocation-scoped wakeup; never interrupts a Host thread or closes the channel. */
     synchronized void interruptCommandRead() throws IOException {
