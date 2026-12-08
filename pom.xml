@@ -11,6 +11,7 @@
     <module>guest-bootstrap</module>
     <module>jbox</module>
     <module>runtime</module>
+    <module>dist</module>
   </modules>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>

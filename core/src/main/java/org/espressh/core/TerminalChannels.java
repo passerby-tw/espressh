@@ -44,6 +44,8 @@ final class TerminalChannels implements AutoCloseable {
         private boolean released;
         private boolean commandInterrupted;
         private boolean shellInterruptPending;
+        private boolean skipInitialLf;
+        private int lastByte = -1;
 
         InputEndpoint(long pid) {
             this.pid = pid;
@@ -68,13 +70,26 @@ final class TerminalChannels implements AutoCloseable {
                     if (foregroundPid == pid) {
                         if (shellInterruptPending) {
                             shellInterruptPending = false;
+                            lastByte = 3;
                             bytes[offset] = 3;
                             return 1;
                         }
                         // A ready pipe read cannot release the monitor between
                         // checking foreground ownership and consuming bytes.
-                        if (eof || inputQueue.input().available() > 0)
-                            return inputQueue.input().read(bytes, offset, length);
+                        if (eof || inputQueue.input().available() > 0) {
+                            if (skipInitialLf) {
+                                skipInitialLf = false;
+                                int value = inputQueue.input().read();
+                                if (value == '\n') continue;
+                                if (value < 0) return -1;
+                                bytes[offset] = (byte) value;
+                                lastByte = value;
+                                return 1;
+                            }
+                            int count = inputQueue.input().read(bytes, offset, length);
+                            if (count > 0) lastByte = bytes[offset + count - 1] & 0xff;
+                            return count;
+                        }
                     }
                     try {
                         inputQueue.wait();
@@ -106,6 +121,14 @@ final class TerminalChannels implements AutoCloseable {
         synchronized (inputQueue) {
             foregroundPid = pid;
             inputQueue.notifyAll();
+        }
+    }
+
+    /** Finish a shell's CRLF delimiter when CR already ended the command line. */
+    void completeShellLine(long shell, long child) {
+        synchronized (inputQueue) {
+            var prior = readers.get(shell);
+            if (prior != null && prior.lastByte == '\r') reader(child).skipInitialLf = true;
         }
     }
 

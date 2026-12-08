@@ -213,7 +213,7 @@ public final class JVK implements AutoCloseable {
   JarEntryPlan packagedShell(LaunchRequest request, String dispatcher) {
     if (!PackagedShell.DISPATCHER.equals(dispatcher)
         || !PackagedShell.matches(request, bootstrap)) return null;
-    return JarEntryPlan.read(request.cwd().resolve(request.argv().get(1)));
+    return PackagedShell.distributionPlan(request.cwd().resolve(request.argv().get(1)));
   }
 
   boolean tryCloseTerminal(long caller, long terminal) {
@@ -436,6 +436,8 @@ public final class JVK implements AutoCloseable {
     // Called under VTS: only concurrent-map/volatile identity reads, never ProcessTable or Guest code.
     var execution = executions.get(pid);
     if (execution == null) return () -> {};
+    Runnable pythonInterrupt = execution.pythonInterrupt();
+    if (pythonInterrupt != null) return () -> controls.execute(pythonInterrupt);
     boolean shell = execution.shellCaller();
     if (!shell) {
       Runnable commandInterrupt = execution.appletInterrupt(() -> {

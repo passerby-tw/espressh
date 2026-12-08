@@ -35,12 +35,18 @@ final class CommandResolver {
         }
     }
     private static final String JAVA_HOME_OPTION="--java.JavaHome=";
+    private static final String PYTHON_ENTRY=":python";
     private static final Set<String> BUILTINS=Set.of("cd","set","export","alias","exit","kill");
     public Command resolve(String line,ShellState shell) {
         var invocation=ShellWords.invocation(line);
         var command=resolveWords(invocation.words(),shell);
         if(invocation.background() && command.launch()==null)throw unavailable("Builtin cannot run in background");
         var launch=command.launch();
+        if(PYTHON_ENTRY.equals(command.entry())) {
+            if(invocation.background())throw unavailable("Python commands require the foreground");
+            if(invocation.redirected()&&launch.argv.length==1)
+                throw unavailable("The Python REPL does not support output redirection");
+        }
         if(invocation.redirected()) {
             if(launch==null)throw unavailable("Builtin output redirection is not supported");
             launch=new LaunchRequestDto(launch.runtimeId,launch.argv,launch.cwd,launch.environmentKeys,launch.environmentValues,
@@ -99,6 +105,7 @@ final class CommandResolver {
             throw new ShellException(ShellException.COMMAND_NOT_AVAILABLE,"Recursive/chained alias is not supported");
         if(BUILTINS.contains(w.get(0)))return new Command(w.get(0),null,w);
         String runtime=shell.runtimeId();
+        if(w.get(0).equals("python"))return python(runtime,w,shell);
         boolean explicitRuntime=false;
         if(w.get(0).equals("runat")) {
             if(w.size()==2&&w.get(1).equals("--list"))return new Command("runat --list",null,w);
@@ -108,7 +115,8 @@ final class CommandResolver {
             boolean javaForm=w.get(0).equals("java");
             if(javaForm)w.remove(0);
             if(w.isEmpty())throw unavailable("Missing Java entry");
-            rejectJavaHomeWithRunat(w);
+            if(!javaForm&&w.get(0).equals("python"))throw config("Python does not support runat");
+            validateRunatEntry(w);
             // Preserve the existing provider-owned grammar when java is omitted.
             if(!javaForm) {
                 expandLauncher(w,shell);
@@ -138,6 +146,7 @@ final class CommandResolver {
             } else break;
         }
         if(w.isEmpty())throw unavailable("Missing Java entry");
+        if(w.get(0).equals(PYTHON_ENTRY))throw unavailable("Use the managed python command");
         if(javaForm&&w.get(0).equals("-version")) {
             if(w.size()!=1)throw config("-version does not accept an application entry or arguments");
             return managed(runtime,w,shell,List.of(),explicitRuntime,javaHome);
@@ -156,13 +165,35 @@ final class CommandResolver {
             throw unavailable("No managed command: "+w.get(0));
         return managed(runtime,w,shell,cp,explicitRuntime,javaHome);
     }
-    private static void rejectJavaHomeWithRunat(List<String>w) {
+
+    private static Command python(String runtime,List<String> words,ShellState shell) {
+        if(words.size()>1) {
+            String entry=words.get(1);
+            switch(entry) {
+                case "--version" -> {
+                    if(words.size()!=2)throw config("python --version does not accept arguments");
+                }
+                case "-c" -> {
+                    if(words.size()<3)throw config("python -c requires code");
+                }
+                default -> {
+                    if(entry.startsWith("-"))throw config("Unsupported managed Python option: "+entry);
+                    if(entry.isEmpty())throw config("Python script path must not be empty");
+                }
+            }
+        }
+        words.set(0,PYTHON_ENTRY);
+        return managed(runtime,words,shell,List.of());
+    }
+
+    private static void validateRunatEntry(List<String>w) {
         int index=0;
         while(index<w.size()) {
             String option=w.get(index);
             if(option.startsWith(JAVA_HOME_OPTION)||option.equals("--java.JavaHome"))
                 throw config("runat and JavaHome cannot select a runtime in the same invocation");
             if((option.equals("-cp")||option.equals("-classpath"))&&index+1<w.size()){index+=2;continue;}
+            if(option.equals(PYTHON_ENTRY))throw unavailable("Use the managed python command");
             return;
         }
     }

@@ -24,6 +24,7 @@ import static org.espressh.runtime.ExecutionTiming.Phase.*;
 public final class EspressoRuntimeProvider implements AutoCloseable {
   private static final boolean TRACE_WORKERS = Boolean.getBoolean("espressh.worker.trace");
   private final Engine engine;
+  private Engine pythonEngine;
 
   String engineVersion() {
     return engine.getVersion();
@@ -135,13 +136,51 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
   /** Receives a Host-bound sys projection; does not construct or define Guest public APIs. */
   public synchronized Execution start(
       ProcessRecord process, RuntimeProfile profile, ProcessIo io, Object sys) {
-    return start(process, profile, io, sys, false);
+    return start(process, profile, io, sys, false, null);
   }
 
   /** Temporary dedicated JBox worker; caller owns its lifetime. Not a Guest API. */
   public synchronized Execution startAppletWorker(
       ProcessRecord process, RuntimeProfile profile, ProcessIo io, Object sys) {
-    return start(process, profile, io, sys, true);
+    return start(process, profile, io, sys, true, null);
+  }
+
+  static final String PYTHON_ENTRY = ":python";
+
+  record PythonLaunch(Engine engine, PythonRuntime.Invocation invocation,
+                      java.util.function.LongConsumer attachForeground,
+                      java.util.function.LongConsumer interruptInput,
+                      java.util.function.LongConsumer clearInterrupt) {}
+
+  synchronized PythonLaunch preparePython(LaunchRequest request,
+                                          java.util.function.LongConsumer attachForeground,
+                                          java.util.function.LongConsumer interruptInput,
+                                          java.util.function.LongConsumer clearInterrupt) {
+    if (closed) throw new KernelException(ErrorCode.RESOURCE_CLOSED, "Provider is closed");
+    if (!"Linux".equals(System.getProperty("os.name"))
+        || !"amd64".equals(System.getProperty("os.arch"))
+        || !"GraalVM Community".equals(System.getProperty("java.vendor"))
+        || !"25.0.5.0.3".equals(System.getProperty("java.version")))
+      throw new KernelException(ErrorCode.COMMAND_NOT_AVAILABLE,
+          "Python requires Linux x86_64 and GraalVM Community JDK 25.0.5.0.3");
+    var invocation = PythonRuntime.parse(request);
+    if (pythonEngine == null) {
+      try {
+        pythonEngine = PythonRuntime.newEngine();
+      } catch (KernelException unavailable) {
+        throw unavailable;
+      } catch (RuntimeException | LinkageError unavailable) {
+        throw new KernelException(ErrorCode.START_FAILED, "Cannot load the Python runtime",
+            unavailable);
+      }
+    }
+    return new PythonLaunch(pythonEngine, invocation, attachForeground, interruptInput,
+        clearInterrupt);
+  }
+
+  synchronized Execution startPython(ProcessRecord process, ProcessIo io, Object sys,
+                                     PythonLaunch launch) {
+    return start(process, null, io, sys, false, Objects.requireNonNull(launch));
   }
 
   private Execution start(
@@ -149,24 +188,31 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
       RuntimeProfile profile,
       ProcessIo io,
       Object sys,
-      boolean appletWorker) {
+      boolean appletWorker,
+      PythonLaunch python) {
     Objects.requireNonNull(process);
-    Objects.requireNonNull(profile);
     Objects.requireNonNull(io);
     Objects.requireNonNull(sys);
     if (closed) throw new KernelException(ErrorCode.RESOURCE_CLOSED, "Provider is closed");
-    if (!profile.id().equals(process.request().runtimeId()))
-      throw new KernelException(ErrorCode.RUNTIME_NOT_FOUND, "Runtime profile mismatch");
-    if (!profile.provider().equals("espresso") || !profile.contextOptions().isEmpty())
-      throw new KernelException(
-          ErrorCode.CONFIG_ERROR,
-          "Only the fixed Espresso policy with no extra context options is supported");
+    if (python == null) {
+      Objects.requireNonNull(profile);
+      if (!profile.id().equals(process.request().runtimeId()))
+        throw new KernelException(ErrorCode.RUNTIME_NOT_FOUND, "Runtime profile mismatch");
+      if (!profile.provider().equals("espresso") || !profile.contextOptions().isEmpty())
+        throw new KernelException(
+            ErrorCode.CONFIG_ERROR,
+            "Only the fixed Espresso policy with no extra context options is supported");
+    }
     if (executions.containsKey(process.pid()))
       throw new KernelException(ErrorCode.INVALID_STATE, "PID already has an execution");
     process.starting();
-    Execution execution = new Execution(process, profile, io, sys, appletWorker);
+    Execution execution = new Execution(process, profile, io, sys, appletWorker, python);
     executions.put(process.pid(), execution);
     try {
+      if (python != null) {
+        onStarted.accept(execution);
+        python.attachForeground().accept(process.pid());
+      }
       execution.worker.start();
     } catch (RuntimeException | Error failure) {
       executions.remove(process.pid(), execution);
@@ -177,9 +223,10 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
       } catch (Exception closeFailure) {
         failure.addSuppressed(closeFailure);
       }
+      execution.cleanup.complete(null);
       throw failure;
     }
-    onStarted.accept(execution);
+    if (python == null) onStarted.accept(execution);
     return execution;
   }
 
@@ -193,6 +240,9 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
     private final Thread worker;
     private final CompletableFuture<Void> cleanup = new CompletableFuture<>();
     private final boolean appletWorker;
+    private final PythonLaunch python;
+    private PythonRuntime.Session pythonSession;
+    private boolean pythonInterruptPending;
     private final LinkedBlockingQueue<AppletCommand> commands = new LinkedBlockingQueue<>();
     private volatile AppletCommand activeCommand;
     private volatile Value cooperativeDispatcher;
@@ -212,13 +262,15 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
         RuntimeProfile profile,
         ProcessIo io,
         Object sys,
-        boolean appletWorker) {
+        boolean appletWorker,
+        PythonLaunch python) {
       this.process = process;
       this.profile = profile;
       this.io = io;
       this.sys = sys;
       this.graphics = new org.espressh.runtime.graphics.HostGraphicsService(process.pid());
       this.appletWorker = appletWorker;
+      this.python = python;
       environment =
           new org.espressh.runtime.substitutions.EnvSubstitution.EnvironmentState(
               process.request().environment());
@@ -306,6 +358,22 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
             unblockInput.run();
           }
         }
+      };
+    }
+
+    Runnable pythonInterrupt() {
+      if (python == null) return null;
+      return () -> {
+        PythonRuntime.Session session;
+        synchronized (this) {
+          if (stop || contextClosing || cleanup.isDone()) return;
+          session = pythonSession;
+          if (session == null) {
+            pythonInterruptPending = true;
+            return;
+          }
+        }
+        session.interrupt();
       };
     }
 
@@ -507,6 +575,31 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
           throw new KernelException(ErrorCode.START_FAILED,
               "Cannot open redirected output: " + failure.getMessage(), failure);
         }
+        if (python != null) {
+          timing.begin(CONTEXT_BUILD);
+          created = PythonRuntime.create(python.engine(), python.invocation(), request, io);
+          synchronized (this) {
+            context = created;
+            if (stop) throw new StoppedBeforeEntry();
+          }
+          timing.begin(HOST_BINDINGS);
+          var session = new PythonRuntime.Session(created, python.invocation(), io, sys,
+              () -> python.interruptInput().accept(process.pid()),
+              () -> python.clearInterrupt().accept(process.pid()));
+          boolean pending;
+          synchronized (this) {
+            if (stop) throw new StoppedBeforeEntry();
+            pythonSession = session;
+            pending = pythonInterruptPending;
+            process.running();
+            entryStarted = true;
+            ready.complete(null);
+          }
+          if (pending) session.interrupt();
+          timing.begin(MAIN);
+          result = ProcessOutcome.exited(session.run());
+          return;
+        }
         timing.begin(ENTRY_RESOLVE);
         Entry entry = resolve(request);
         timing.begin(CONTEXT_CONFIG);
@@ -624,7 +717,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
         timing.begin(ENTRY_END);
         // Both a returned main and a failed Java boot can leave Guest threads running.
         // Cancellation for cleanup alone preserves the original process outcome.
-        boolean cancelOnClose = diagnosticCause == null
+        boolean cancelOnClose = python != null || diagnosticCause == null
             || (initializingJava && result != null && result.state() == ProcessState.FAILED);
         traceWorker("ENTRY_ENDED", false);
         org.espressh.runtime.substitutions.EnvSubstitution.end();
@@ -685,6 +778,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
           synchronized (this) {
             context = null;
             cooperativeDispatcher = null;
+            pythonSession = null;
           }
           if (result == null)
             result = ProcessOutcome.failed(ErrorCode.START_FAILED, "No runtime result");
@@ -709,7 +803,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
   private record Entry(String mainClass, List<String> arguments, List<Path> classpath,
                        List<String> addOpens) {}
 
-  private static Entry resolve(LaunchRequest request) {
+  private Entry resolve(LaunchRequest request) {
     List<String> words = new ArrayList<>(request.argv());
     List<Path> cp = request.classpath();
     List<String> addOpens = List.of();
@@ -729,7 +823,10 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
     } else if (words.get(0).equals("-jar")) {
       if (words.size() < 2) throw new KernelException(ErrorCode.ENTRY_NOT_FOUND, "Missing JAR");
       words.remove(0);
-      JarEntryPlan plan = JarEntryPlan.read(request.cwd().resolve(words.remove(0)));
+      Path jar = request.cwd().resolve(words.remove(0));
+      JarEntryPlan plan = PackagedShell.isDistributionJar(jar, guestClasspath.distribution())
+          ? PackagedShell.distributionPlan(jar)
+          : JarEntryPlan.read(jar);
       main = plan.mainClass();
       cp = plan.classpath();
       addOpens = plan.addOpens();
@@ -766,7 +863,11 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
     }
     for (Execution execution : active) execution.stop();
     for (Execution execution : active) execution.cleanupCompletion().join();
-    engine.close();
-    guestClasspath.close();
+    try {
+      if (pythonEngine != null) pythonEngine.close();
+    } finally {
+      try { engine.close(); }
+      finally { guestClasspath.close(); }
+    }
   }
 }

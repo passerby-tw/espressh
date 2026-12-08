@@ -242,6 +242,16 @@ public final class VirtualTerminalService {
   }
 
   public synchronized void pushForeground(long terminalId, long expectedParent, long childPid) {
+    pushForeground(terminalId, expectedParent, childPid, false);
+  }
+
+  public synchronized void pushForegroundFromShell(long terminalId, long expectedParent,
+                                                    long childPid) {
+    pushForeground(terminalId, expectedParent, childPid, true);
+  }
+
+  private void pushForeground(long terminalId, long expectedParent, long childPid,
+                              boolean completeShellLine) {
     State s = state(terminalId);
     if (s.phase != Phase.ACTIVE
         || s.foreground.get(s.foreground.size() - 1) != expectedParent
@@ -249,6 +259,8 @@ public final class VirtualTerminalService {
         || s.foreground.contains(childPid)) {
       throw new KernelException(ErrorCode.INVALID_STATE, "Invalid foreground transition");
     }
+    if (completeShellLine && s.channels != null)
+      s.channels.completeShellLine(expectedParent, childPid);
     s.foreground.add(childPid);
     s.updateInputForeground();
   }

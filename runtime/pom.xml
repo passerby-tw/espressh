@@ -47,6 +47,22 @@
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <configuration>
+          <annotationProcessorPaths>
+            <path>
+              <groupId>org.graalvm.truffle</groupId>
+              <artifactId>truffle-dsl-processor</artifactId>
+              <version>${graalvm.version}</version>
+            </path>
+          </annotationProcessorPaths>
+          <annotationProcessors>
+            <annotationProcessor>com.oracle.truffle.dsl.processor.InstrumentRegistrationProcessor</annotationProcessor>
+          </annotationProcessors>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
         <version>3.6.1</version>
         <executions>
@@ -84,6 +100,7 @@
                   <mainClass>org.espressh.runtime.Espressh</mainClass>
                   <manifestEntries>
                     <Multi-Release>true</Multi-Release>
+                    <Class-Path>lib/python-language-${graalvm.version}.jar lib/python-resources-${graalvm.version}.jar lib/icu4j-${graalvm.version}.jar lib/regex-${graalvm.version}.jar lib/xz-${graalvm.version}.jar lib/profiler-tool-${graalvm.version}.jar</Class-Path>
                   </manifestEntries>
                 </transformer>
               </transformers>

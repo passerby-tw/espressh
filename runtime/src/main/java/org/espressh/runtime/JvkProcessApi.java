@@ -395,6 +395,8 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
   public long spawn(LaunchRequest request) {
     synchronized (this) {
       processAuthorized();
+      if (request.argv().get(0).equals(EspressoRuntimeProvider.PYTHON_ENTRY))
+        return spawnPython(request);
       if (!allowed && (!request.runtimeId().equals(table.inspect(caller).request().runtimeId())
           || JavaInvocation.selectsHome(request)))
         throw denied("Ordinary child must use its caller's Guest runtime");
@@ -446,18 +448,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
               nested ? vts.processIo(terminal, child.pid())
                   : ProcessIo.background(output.out(), output.err()), childApi);
           var restored = nested ? execution.cleanupCompletion().whenComplete((unused, failure) -> {
-            if (failure == null) {
-              vts.releaseProcessIo(terminal, child.pid());
-              vts.foregroundCompleted(terminal, child.pid());
-            }
+            if (failure == null) restoreForeground(child.pid());
           }) : execution.cleanupCompletion();
           children.put(child.pid(), restored);
           return child.pid();
         } catch (RuntimeException failure) {
-          if (foreground) {
-            vts.releaseProcessIo(terminal, child.pid());
-            vts.foregroundCompleted(terminal, child.pid());
-          }
+          if (foreground) restoreForeground(child.pid());
           if (!child.state().terminal()) {
             child.requestStop();
             child.confirm(ProcessOutcome.failed(ErrorCode.START_FAILED, "Managed start failed"));
@@ -465,6 +461,62 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
           throw failure;
         }
       }
+    }
+  }
+
+  private long spawnPython(LaunchRequest request) {
+    if (!shellCaller || terminal < 0 || vts.foreground(terminal) != caller
+        || vts.closing(terminal))
+      throw denied("Python launch requires the running foreground shell");
+    if (!request.classpath().isEmpty()
+        || !request.runtimeId().equals(table.inspect(caller).request().runtimeId()))
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Python takes no Java runtime or classpath");
+    var launch = provider.preparePython(request,
+        pid -> vts.pushForegroundFromShell(terminal, caller, pid),
+        pid -> {
+          try { vts.interruptCommandInput(terminal, pid); }
+          catch (IOException | KernelException gone) { /* terminal closed during dispatch */ }
+        }, pid -> vts.clearCommandInterrupt(terminal, pid));
+    var normalized = new LaunchRequest(EspressoRuntimeProvider.PYTHON_ENTRY, request.argv(),
+        request.cwd(), request.environment(), List.of(), request.stdoutPath(), request.stdoutAppend(),
+        request.stderrPath(), request.stderrAppend());
+    synchronized (table) {
+      processAuthorized();
+      if (vts.foreground(terminal) != caller || vts.closing(terminal))
+        throw denied("Python launch requires the running foreground shell");
+      var child = table.spawn(caller, normalized);
+      try {
+        var childApi = new JvkProcessApi(table, provider, profiles, vts, terminal, child.pid(), false);
+        var execution = provider.startPython(child, vts.processIo(terminal, child.pid()), childApi,
+            launch);
+        children.put(child.pid(), execution.cleanupCompletion().whenComplete((unused, failure) -> {
+          if (failure == null) restoreForeground(child.pid());
+        }));
+        return child.pid();
+      } catch (RuntimeException | Error failure) {
+        try {
+          vts.releaseProcessIo(terminal, child.pid());
+          if (vts.foreground(terminal) == child.pid())
+            vts.foregroundCompleted(terminal, child.pid());
+        } catch (RuntimeException restoreFailure) {
+          if (!(restoreFailure instanceof KernelException k && k.code() == ErrorCode.RESOURCE_CLOSED))
+            failure.addSuppressed(restoreFailure);
+        }
+        if (!child.state().terminal()) {
+          child.requestStop();
+          child.confirm(ProcessOutcome.failed(ErrorCode.START_FAILED, "Managed Python start failed"));
+        }
+        throw failure;
+      }
+    }
+  }
+
+  private void restoreForeground(long pid) {
+    try {
+      vts.releaseProcessIo(terminal, pid);
+      vts.foregroundCompleted(terminal, pid);
+    } catch (KernelException gone) {
+      if (gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
     }
   }
 
