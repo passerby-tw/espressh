@@ -12,12 +12,12 @@ Espressh uses GraalVM Espresso to run Java applications and provides an interact
 
 **Run existing Java applications without changing their source, recompiling them, or adding a JVK API dependency.** Compatibility depends on the selected guest JDK and the Java APIs supported by Espresso.
 
-The `espressh-leyden` branch supports optional Leyden AOT caching for Host startup. Guest standard output and error use direct Espresso interop for flush, with stream bytes carried by EspressoLibs.
+Espressh supports optional Leyden AOT caching for Host startup. Guest standard output and error use direct Espresso interop for flush, with stream bytes carried by EspressoLibs. Optional language runtimes such as GraalPy can be added at build time without changing the base `espressh.jar`.
 
 ## How it works
 
 - **JVK** manages processes, virtual terminals, and resource lifecycles.
-- **JVP** is a managed logical process with its own Espresso Context. Its PID identifies a process within Espressh.
+- **JVP** is a managed logical process with its own language Context. Java JVPs use Espresso. A PID identifies each process within Espressh.
 - **VTS** provides virtual terminals and manages frontend connections and foreground input.
 - **JBox** supplies `init`, `esh`, and commands such as `ls`, `cat`, `ps`, and `top`.
 
@@ -53,11 +53,11 @@ mvn clean package
 
 The first build needs network access to download Maven dependencies. Maven writes the executable to `runtime/target/espressh.jar`.
 
-This single JAR includes Espressh, JBox, and runtime dependencies. No separate boot JAR or dependency directory is required. **A JDK must still be installed.**
+The default Java-only build packages Espressh, JBox, and their runtime dependencies in one executable JAR. **A JDK must still be installed.**
 
 The [guest-bootstrap POM](guest-bootstrap/pom.xml) extracts the Guest Polyglot API from the pinned Espresso SDK for compilation. At runtime Espresso provides that API to each Guest Context. The [runtime POM](runtime/pom.xml) assembles the executable JAR.
 
-Espressh prepares a small private Guest classpath in the host JVM's temporary directory, which must be writable. It keeps the public distribution as one JAR and removes the temporary files after confirmed shutdown.
+Espressh prepares a small private Guest classpath in the host JVM's temporary directory, which must be writable. Espressh removes these temporary files after confirmed shutdown.
 
 Stop any Espressh instance using the JAR before rebuilding it, or build in a separate directory to avoid replacing a running application's JAR.
 
@@ -103,16 +103,62 @@ java --add-modules=jdk.internal.vm.ci -Xmx3g \
   -jar runtime/target/espressh.jar
 ```
 
-Check the startup log for `Using AOT-linked classes: true`. Keep `--add-modules=jdk.internal.vm.ci` in both commands for the GraalVM build listed above. Use the same Host JDK build, JAR, and JVM settings for both runs. Train again after rebuilding the JAR or upgrading the Host JDK. Each new Guest still initializes its own Espresso Context.
+Check the startup log for `Using AOT-linked classes: true`. Keep `--add-modules=jdk.internal.vm.ci` in both commands for the GraalVM build listed above. Use the same Host JDK build, JAR, and JVM settings for both runs. Train again after rebuilding the JAR or upgrading the Host JDK. Each new Java Guest still initializes its own Espresso Context.
+
+For the optional Python distribution, use `dist/target/espressh/espressh.jar`
+in both commands, keep its sibling `lib/` contents the same for training and
+startup, and choose a separate cache path, such as `dist/target/espressh-python.aot`.
+
+## Optional Python runtime
+
+On Linux x86_64 with GraalVM Community JDK 25.0.5.0.3, build the optional
+GraalPy distribution from the repository root with `-Ppython` (or `-Pall` to
+bundle all available optional runtimes):
+
+```sh
+mvn -Ppython clean package
+java -jar dist/target/espressh/espressh.jar
+```
+
+From `esh`, use `python` for the REPL, `python --version`,
+`python -c 'print("hello")'`, or `python script.py arg`.
+Ctrl-C interrupts the current REPL input or evaluation and keeps the REPL open.
+In a script, an uncaught `KeyboardInterrupt` exits the Python invocation with
+status 130. Python commands run in the foreground only (no `&` or `runat`);
+`--version`, `-c`, and scripts support output redirection, while the REPL does
+not.
+
+`dist/target/espressh/` pairs the same executable JAR produced by the build in
+`runtime/target/` with a sibling `lib/` directory containing the matching
+GraalPy dependencies. The manifest's `Class-Path` lists individual JAR paths
+relative to `espressh.jar`, so startup works from any working directory.
+Place the listed dependencies beside the JAR in `lib/` and keep the directory
+with the JAR when moving the distribution. The JVM skips missing entries and
+only considers the paths listed in the manifest.
+
+In a Python-enabled session, running `java /path/to/espressh.jar` from `esh`
+starts a nested shell. Commands such as `python --version` and
+`python -c 'print("hello")'` use the Python runtime available to the current JVK.
+
+Python runs in a managed JVP with its own on-demand GraalPy Engine and Context.
+Native extensions, `pip`, virtual environments, and `subprocess` launch are
+outside this release's Python scope. The default `mvn package` and
+`java -jar runtime/target/espressh.jar` entry remain the Java-only distribution.
 
 ## Docker
 
-The [Dockerfile](Dockerfile) uses `ghcr.io/graalvm/jdk-community:25i5-25.0.5.0.3-ol9` for both stages through `GRAALVM_IMAGE`. The build stage runs `mvn -B -ntp package`. The final image contains the complete JDK and starts `/opt/espressh/espressh.jar` with `java -jar`.
+The [Dockerfile](Dockerfile) uses `ghcr.io/graalvm/jdk-community:25i5-25.0.5.0.3-ol9` for both stages through `GRAALVM_IMAGE`. By default the build stage runs `mvn -B -ntp package` for the Java-only image. Pass `MAVEN_PROFILES` to include optional runtimes in `/opt/espressh/lib/` while keeping the same `java -jar /opt/espressh/espressh.jar` entry point.
 
-Build the image from the repository root:
+Build the Java-only image from the repository root:
 
 ```sh
 docker build -t espressh .
+```
+
+Build with the optional Python runtime (or `MAVEN_PROFILES=all`):
+
+```sh
+docker build --build-arg MAVEN_PROFILES=python -t espressh:python .
 ```
 
 Start an interactive session:
@@ -268,6 +314,7 @@ Enter `Y` or press Enter to coordinate shutdown of all JVPs and exit Espressh. E
 | [core](core/) | Processes, VTS, runtime policy, and lifecycle management |
 | [guest-bootstrap](guest-bootstrap/) | Guest API provider, IO, and AWT adapters |
 | [jbox](jbox/) | `init`, `esh`, and command utilities |
-| [runtime](runtime/) | Host entry point, Espresso integration, and single-JAR packaging |
+| [runtime](runtime/) | Host entry point, Espresso/GraalPy integration, and `espressh.jar` packaging |
+| [dist](dist/) | Optional distribution assembly (`-Ppython`, `-Pall`) pairing `espressh.jar` with `lib/` |
 
 Only applications that explicitly use JVK features, such as requesting a VTS virtual terminal, need `jvk-api`. Ordinary Java applications have no such dependency. Use Maven `provided` scope when depending on the API. Espressh supplies the API and provider at runtime; applications should not bundle JVK or Espresso implementations.
