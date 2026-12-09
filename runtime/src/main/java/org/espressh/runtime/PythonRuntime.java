@@ -2,9 +2,13 @@ package org.espressh.runtime;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import org.espressh.core.ErrorCode;
 import org.espressh.core.KernelException;
 import org.espressh.core.LaunchRequest;
@@ -87,27 +91,32 @@ final class PythonRuntime {
 
   private PythonRuntime() {}
 
+  private static final String PYTHON_MINOR = "3.13";
+
   enum Mode { VERSION, REPL, COMMAND, SCRIPT }
 
-  record Invocation(Mode mode, String source, List<String> argv) {}
+  record Venv(Path root, Path executable) {}
+
+  record Invocation(Mode mode, String source, List<String> argv, Venv venv) {}
 
   static Invocation parse(LaunchRequest request) {
     List<String> words = request.argv().subList(1, request.argv().size());
+    Venv venv = resolveVenv(request);
     if (words.isEmpty()) {
       if (request.redirectsOutput()) throw invalid("Python REPL does not support output redirection");
-      return new Invocation(Mode.REPL, "", List.of(""));
+      return new Invocation(Mode.REPL, "", List.of(""), venv);
     }
     String head = words.get(0);
     if (head.equals("--version")) {
       if (words.size() != 1) throw invalid("python --version does not take arguments");
-      return new Invocation(Mode.VERSION, "", List.of(""));
+      return new Invocation(Mode.VERSION, "", List.of(""), venv);
     }
     if (head.equals("-c")) {
       if (words.size() < 2) throw invalid("python -c requires code");
       var argv = new java.util.ArrayList<String>();
       argv.add("-c");
       argv.addAll(words.subList(2, words.size()));
-      return new Invocation(Mode.COMMAND, words.get(1), List.copyOf(argv));
+      return new Invocation(Mode.COMMAND, words.get(1), List.copyOf(argv), venv);
     }
     if (head.startsWith("-") || !head.endsWith(".py"))
       throw invalid("Use python, python --version, python -c <code>, or python <script.py>");
@@ -115,7 +124,63 @@ final class PythonRuntime {
     catch (InvalidPathException invalid) {
       throw new KernelException(ErrorCode.CONFIG_ERROR, "Invalid Python script path", invalid);
     }
-    return new Invocation(Mode.SCRIPT, head, List.copyOf(words));
+    return new Invocation(Mode.SCRIPT, head, List.copyOf(words), venv);
+  }
+
+  private static Venv resolveVenv(LaunchRequest request) {
+    String raw = request.environment().get("VIRTUAL_ENV");
+    if (raw == null || raw.isEmpty()) return null;
+    if (raw.isBlank() || raw.indexOf('\0') >= 0) throw invalid("Invalid VIRTUAL_ENV path");
+    Path root;
+    try {
+      root = request.cwd().resolve(raw).toRealPath();
+    } catch (InvalidPathException invalid) {
+      throw invalid("Invalid VIRTUAL_ENV path: " + raw);
+    } catch (IOException missing) {
+      throw invalid("VIRTUAL_ENV directory not found: " + raw);
+    }
+    if (!Files.isDirectory(root)) throw invalid("VIRTUAL_ENV is not a directory: " + root);
+    Path cfg = root.resolve("pyvenv.cfg");
+    if (!Files.isRegularFile(cfg)) throw invalid("VIRTUAL_ENV is missing pyvenv.cfg: " + root);
+    validatePyvenvCfg(cfg);
+    Path sitePackages = root.resolve("lib").resolve("python" + PYTHON_MINOR).resolve("site-packages");
+    if (!Files.isDirectory(sitePackages))
+      throw invalid("VIRTUAL_ENV is missing lib/python" + PYTHON_MINOR + "/site-packages: " + root);
+    Path bin = root.resolve("bin");
+    Path executable = bin.resolve("python");
+    if (Files.exists(bin.resolve("graalpy"), LinkOption.NOFOLLOW_LINKS))
+      executable = bin.resolve("graalpy");
+    else if (!Files.exists(executable, LinkOption.NOFOLLOW_LINKS)
+        && Files.exists(bin.resolve("python3"), LinkOption.NOFOLLOW_LINKS))
+      executable = bin.resolve("python3");
+    return new Venv(root, executable);
+  }
+
+  private static void validatePyvenvCfg(Path cfg) {
+    List<String> lines;
+    try {
+      lines = Files.readAllLines(cfg, StandardCharsets.UTF_8);
+    } catch (IOException unreadable) {
+      throw invalid("Cannot read pyvenv.cfg: " + cfg);
+    }
+    for (String line : lines) {
+      String trimmed = line.trim();
+      if (trimmed.isEmpty()) continue;
+      int eq = line.indexOf('=');
+      if (eq <= 0) throw invalid("Invalid pyvenv.cfg entry in " + cfg);
+      String key = line.substring(0, eq).trim().toLowerCase(Locale.ROOT);
+      String value = line.substring(eq + 1).trim();
+      if (key.equals("include-system-site-packages")) {
+        if ("true".equalsIgnoreCase(value))
+          throw invalid("VIRTUAL_ENV with include-system-site-packages=true is unsupported");
+        if (!"false".equalsIgnoreCase(value))
+          throw invalid("Invalid include-system-site-packages in pyvenv.cfg: " + value);
+      } else if (key.equals("version") || key.equals("version_info")) {
+        if (!value.equals(PYTHON_MINOR) && !value.startsWith(PYTHON_MINOR + "."))
+          throw invalid("Unsupported VIRTUAL_ENV Python version (requires " + PYTHON_MINOR + "): "
+              + value);
+      }
+    }
   }
 
   private static KernelException invalid(String message) {
@@ -153,7 +218,8 @@ final class PythonRuntime {
       @Override public int available() { return 0; }
       @Override public void close() {}
     };
-    return Context.newBuilder(PYTHON)
+    boolean mountVenv = invocation.venv() != null && invocation.mode() != Mode.VERSION;
+    var builder = Context.newBuilder(PYTHON)
         .engine(engine)
         .allowExperimentalOptions(true)
         .allowIO(IOAccess.ALL)
@@ -176,12 +242,17 @@ final class PythonRuntime {
         .option("python.PosixModuleBackend", "java")
         .option("python.AllowSignalHandlers", "false")
         .option("python.IgnoreEnvironmentFlag", "true")
-        .option("python.NoSiteFlag", "true")
+        .option("python.NoSiteFlag", Boolean.toString(!mountVenv))
         .option("python.NoUserSiteFlag", "true")
         .option("python.UnbufferedIO", "true")
         .option("python.StandardStreamEncoding", "utf-8")
-        .option("python.TerminalIsInteractive", Boolean.toString(invocation.mode() == Mode.REPL))
-        .build();
+        .option("python.TerminalIsInteractive", Boolean.toString(invocation.mode() == Mode.REPL));
+    if (mountVenv) {
+      builder
+          .option("python.Executable", invocation.venv().executable().toString())
+          .option("python.ForceImportSite", "true");
+    }
+    return builder.build();
   }
 
   static final class Session {

@@ -141,8 +141,23 @@ starts a nested shell. Commands such as `python --version` and
 `python -c 'print("hello")'` use the Python runtime available to the current JVK.
 
 Python runs in a managed JVP with its own on-demand GraalPy Engine and Context.
-Native extensions, `pip`, virtual environments, and `subprocess` launch are
-outside this release's Python scope. The default `mvn package` and
+To mount an existing pure-Python 3.13 virtual environment prepared outside
+Espressh, export `VIRTUAL_ENV` in `esh` before running `python` (clear it with
+`export VIRTUAL_ENV=` to return to the base stdlib environment):
+
+```text
+esh> export VIRTUAL_ENV=/path/to/venv
+esh> python script.py
+esh> export VIRTUAL_ENV=
+```
+
+JVK resolves `VIRTUAL_ENV` against the shell's working directory and validates
+`pyvenv.cfg` (Python 3.13, `include-system-site-packages` must not be `true`)
+and `lib/python3.13/site-packages` before launching the Python Context. User
+site-packages (`~/.local`) remain disabled, and `.pth` / `sitecustomize.py`
+initialization runs under the same no-native, no-process Context policy.
+Native extensions, `pip`, venv creation, and `subprocess` launch remain outside
+this release's Python scope. The default `mvn package` and
 `java -jar runtime/target/espressh.jar` entry remain the Java-only distribution.
 
 ## Docker
