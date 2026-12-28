@@ -41,6 +41,17 @@
       <type>pom</type>
       <scope>runtime</scope>
     </dependency>
+    <dependency>
+      <groupId>org.jline</groupId>
+      <artifactId>jline-builtins</artifactId>
+      <version>${jline.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>org.jline</groupId>
+          <artifactId>jline-native</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
   </dependencies>
   <build>
     <finalName>espressh</finalName>
@@ -103,7 +114,7 @@
                   <mainClass>org.espressh.runtime.Espressh</mainClass>
                   <manifestEntries>
                     <Multi-Release>true</Multi-Release>
-                    <Class-Path>lib/antlr4-${graalvm.version}.jar lib/collections-${graalvm.version}.jar lib/espresso-language-${graalvm.version}.jar lib/espresso-libs-resources-${graalvm.version}.jar lib/espresso-shared-${graalvm.version}.jar lib/jniutils-${graalvm.version}.jar lib/llvm-api-${graalvm.version}.jar lib/llvm-language-${graalvm.version}.jar lib/llvm-language-native-${graalvm.version}.jar lib/llvm-language-native-resources-${graalvm.version}.jar lib/llvm-language-nfi-${graalvm.version}.jar lib/nativeimage-${graalvm.version}.jar lib/polyglot-${graalvm.version}.jar lib/truffle-api-${graalvm.version}.jar lib/truffle-compiler-${graalvm.version}.jar lib/truffle-nfi-${graalvm.version}.jar lib/truffle-nfi-libffi-${graalvm.version}.jar lib/truffle-nfi-panama-${graalvm.version}.jar lib/truffle-runtime-${graalvm.version}.jar lib/word-${graalvm.version}.jar</Class-Path>
+                    <Class-Path>lib/antlr4-${graalvm.version}.jar lib/collections-${graalvm.version}.jar lib/espresso-language-${graalvm.version}.jar lib/espresso-libs-resources-${graalvm.version}.jar lib/espresso-shared-${graalvm.version}.jar lib/jniutils-${graalvm.version}.jar lib/llvm-api-${graalvm.version}.jar lib/llvm-language-${graalvm.version}.jar lib/llvm-language-native-${graalvm.version}.jar lib/llvm-language-native-resources-${graalvm.version}.jar lib/llvm-language-nfi-${graalvm.version}.jar lib/nativeimage-${graalvm.version}.jar lib/polyglot-${graalvm.version}.jar lib/truffle-api-${graalvm.version}.jar lib/truffle-compiler-${graalvm.version}.jar lib/truffle-nfi-${graalvm.version}.jar lib/truffle-nfi-libffi-${graalvm.version}.jar lib/truffle-nfi-panama-${graalvm.version}.jar lib/truffle-runtime-${graalvm.version}.jar lib/word-${graalvm.version}.jar lib/jline-builtins-${jline.version}.jar lib/jline-reader-${jline.version}.jar lib/jline-style-${jline.version}.jar lib/jline-terminal-${jline.version}.jar</Class-Path>
                   </manifestEntries>
                 </transformer>
               </transformers>

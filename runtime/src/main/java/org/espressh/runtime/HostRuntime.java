@@ -21,7 +21,9 @@ final class HostRuntime {
   static final String JBOX_CLASS = "org.espressh.jbox.JBox";
   private static final String JBOX_PREFIX = JBOX_CLASS + ":";
   private static final Set<String> ALLOWED_TARGETS =
-      Set.of("init", "esh", "shutdown", "true", "false", "echo", "pwd", "cat", "ls", "ps", "top");
+      Set.of(
+          "init", "esh", "shutdown", "true", "false", "echo", "pwd", "cat", "ls", "ps", "top",
+          "wc", "head", "tail", "sort", "date", "sleep");
 
   private HostRuntime() {}
 
@@ -52,8 +54,11 @@ final class HostRuntime {
     if (!(sys instanceof JvkProcessApi api)) {
       throw new IllegalStateException("HostRuntime requires JvkProcessApi");
     }
-    JvkSystem hostSys = api.toHostSystem();
     String[] hostArgs = extractArgs(process.request().argv());
+    if (hostArgs.length > 0 && HostPosix.TARGETS.contains(hostArgs[0])) {
+      return HostPosix.run(hostArgs[0], hostArgs, process, io);
+    }
+    JvkSystem hostSys = api.toHostSystem();
     PrintStream out = new PrintStream(io.out(), false, StandardCharsets.UTF_8);
     PrintStream err = new PrintStream(io.err(), false, StandardCharsets.UTF_8);
     JBoxContext ctx =

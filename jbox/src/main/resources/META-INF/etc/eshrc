@@ -12,3 +12,10 @@ alias top=org.espressh.jbox.JBox:top
 
 alias pwd=org.espressh.jbox.JBox:pwd
 alias cat=org.espressh.jbox.JBox:cat
+
+alias wc=org.espressh.jbox.JBox:wc
+alias head=org.espressh.jbox.JBox:head
+alias tail=org.espressh.jbox.JBox:tail
+alias sort=org.espressh.jbox.JBox:sort
+alias date=org.espressh.jbox.JBox:date
+alias sleep=org.espressh.jbox.JBox:sleep
