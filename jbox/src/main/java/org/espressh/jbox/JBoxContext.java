@@ -1,5 +1,6 @@
 package org.espressh.jbox;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.file.Path;
@@ -22,7 +23,27 @@ public record JBoxContext(
     InputStream in,
     PrintStream out,
     PrintStream err,
-    boolean hostMode) {
+    boolean hostMode,
+    LineInput lineInput) {
+  /** Optional interactive line editor hook (e.g. JLine on HostRuntime). */
+  public interface LineInput {
+    /** Returns the next line (empty string on interrupt), or {@code null} on EOF. */
+    String readLine(String prompt) throws IOException;
+  }
+
+  public JBoxContext(
+      JvkSystem sys,
+      Path cwd,
+      Map<String, String> env,
+      List<Path> classpath,
+      String runtimeId,
+      InputStream in,
+      PrintStream out,
+      PrintStream err,
+      boolean hostMode) {
+    this(sys, cwd, env, classpath, runtimeId, in, out, err, hostMode, null);
+  }
+
   public JBoxContext {
     Objects.requireNonNull(sys);
     Objects.requireNonNull(cwd);

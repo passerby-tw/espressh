@@ -24,21 +24,30 @@ public final class Esh {
         var resolver=new CommandResolver();
         var input=new ShellInput(ctx.in());
         prompt: while(true) {
-            out.print("esh> ");out.flush();
-            ByteArrayOutputStream line=new ByteArrayOutputStream();int value;
-            while((value=input.read())!=-1&&value!='\n'&&value!='\r') {
-                if(value==3){line.reset();out.println();out.flush();continue prompt;}
-                ShellInput.append(line,value);
+            String text;
+            if(ctx.lineInput()!=null) {
+                String read=ctx.lineInput().readLine("esh> ");
+                if(read==null)return;
+                if(read.equals("\u0003"))continue;
+                text=read.trim();
+            } else {
+                out.print("esh> ");out.flush();
+                ByteArrayOutputStream line=new ByteArrayOutputStream();int value;
+                while((value=input.read())!=-1&&value!='\n'&&value!='\r') {
+                    if(value==3){line.reset();out.println();out.flush();continue prompt;}
+                    ShellInput.append(line,value);
+                }
+                if(value==-1)return; // Transport EOF does not define a keyboard exit binding.
+                text=line.toString(StandardCharsets.UTF_8).trim();
             }
-            if(value==-1)return; // Transport EOF does not define a keyboard exit binding.
-            String text=line.toString(StandardCharsets.UTF_8).trim();if(text.isEmpty())continue;
+            if(text.isEmpty())continue;
             try {
                 var command=resolver.resolve(text,state);
                 if(command.launch()==null) {
                     if(command.builtin().isEmpty())continue;
                     if(command.builtin().equals("exit")) {
                         if(!rootTerminal(sys) || sys.tryCloseTerminal())return;
-                        if(confirmShutdown(input,out)){sys.requestShutdown();return;}
+                        if(confirmShutdown(ctx,input,out)){sys.requestShutdown();return;}
                     } else if(command.builtin().equals("kill")) {
                         var words=command.words();
                         long pid;
@@ -118,16 +127,24 @@ public final class Esh {
     private static boolean rootTerminal(JvkSystem sys) {
         return sys.terminalState().root();
     }
-    private static boolean confirmShutdown(ShellInput input, PrintStream out)throws IOException {
+    private static boolean confirmShutdown(JBoxContext ctx, ShellInput input, PrintStream out)throws IOException {
         while(true){
-            out.print("Shut down Espressh and stop all running programs? [Y/n] ");out.flush();
-            ByteArrayOutputStream reply=new ByteArrayOutputStream();int value;
-            while((value=input.read())!=-1&&value!='\n'&&value!='\r'){
-                if(value==3){out.println();out.flush();return false;}
-                ShellInput.append(reply,value);
+            String answer;
+            if(ctx.lineInput()!=null) {
+                String read=ctx.lineInput().readLine("Shut down Espressh and stop all running programs? [Y/n] ");
+                if(read==null)throw new EOFException("Frontend transport lost during exit confirmation");
+                if(read.equals("\u0003"))return false;
+                answer=read.trim();
+            } else {
+                out.print("Shut down Espressh and stop all running programs? [Y/n] ");out.flush();
+                ByteArrayOutputStream reply=new ByteArrayOutputStream();int value;
+                while((value=input.read())!=-1&&value!='\n'&&value!='\r'){
+                    if(value==3){out.println();out.flush();return false;}
+                    ShellInput.append(reply,value);
+                }
+                if(value==-1)throw new EOFException("Frontend transport lost during exit confirmation");
+                answer=reply.toString(StandardCharsets.UTF_8).trim();
             }
-            if(value==-1)throw new EOFException("Frontend transport lost during exit confirmation");
-            String answer=reply.toString(StandardCharsets.UTF_8).trim();
             if(answer.isEmpty()||answer.equalsIgnoreCase("y"))return true;
             if(answer.equalsIgnoreCase("n"))return false;
         }
