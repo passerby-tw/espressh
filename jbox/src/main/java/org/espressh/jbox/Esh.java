@@ -66,6 +66,11 @@ public final class Esh {
                 } else {
                     var request=command.launch();
                     if(command.background())sys.spawn(request);
+                    else if(ctx.hostMode() && command.explicitRuntime() && command.isLifecycleTarget()) {
+                        throw new ShellException(
+                            ShellException.CONFIG_ERROR,
+                            "CONFIG_ERROR: Explicit runat is not supported for lifecycle target in HostRuntime mode");
+                    }
                     else if(ctx.hostMode() && command.usesHostApplet()) {
                         int code=sys.runApplet(request);
                         if(code!=0 && code!=130) {

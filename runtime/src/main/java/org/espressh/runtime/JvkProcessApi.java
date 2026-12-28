@@ -886,7 +886,6 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
           RuntimeProfile profile = profile(request.runtimeId());
           var output = effectiveIo;
           if (output == null) throw denied("Caller IO is not initialized");
-          boolean interactive = !request.redirectsOutput();
           var child = table.spawn(caller, request);
           childPid = child.pid();
           boolean foreground = false;
@@ -896,27 +895,20 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
             childApi.appletInspection = true;
             childApi.inspectionOwner = caller;
             childApi.kernel = kernel;
-            if (interactive) {
-              vts.pushForeground(terminal, caller, child.pid());
-              foreground = true;
-            }
-            ProcessIo childIo =
-                interactive
-                    ? vts.processIo(terminal, child.pid())
-                    : ProcessIo.background(output.out(), output.err());
+            vts.pushForeground(terminal, caller, child.pid());
+            foreground = true;
+            ProcessIo childIo = vts.processIo(terminal, child.pid());
             var execution = provider.startHost(child, profile, childIo, childApi);
             var restored =
-                interactive
-                    ? execution
-                        .cleanupCompletion()
-                        .whenComplete(
-                            (unused, failure) -> {
-                              if (failure == null) {
-                                vts.releaseProcessIo(terminal, child.pid());
-                                vts.foregroundCompleted(terminal, child.pid());
-                              }
-                            })
-                    : execution.cleanupCompletion();
+                execution
+                    .cleanupCompletion()
+                    .whenComplete(
+                        (unused, failure) -> {
+                          if (failure == null) {
+                            vts.releaseProcessIo(terminal, child.pid());
+                            vts.foregroundCompleted(terminal, child.pid());
+                          }
+                        });
             children.put(child.pid(), restored);
           } catch (RuntimeException failure) {
             if (foreground) {

@@ -33,6 +33,10 @@ final class CommandResolver {
                 &&launch.stdoutPath==null&&launch.stderrPath==null
                 &&!Set.of("esh","init","shutdown").contains(entry.substring(colon+1));
         }
+        boolean isLifecycleTarget() {
+            String entry=entry();int colon=entry.indexOf(':');
+            return colon>0&&Set.of("esh","init","shutdown").contains(entry.substring(colon+1));
+        }
         boolean usesHostApplet() {
             String entry=entry();int colon=entry.indexOf(':');
             return !background&&!explicitRuntime&&colon>0
