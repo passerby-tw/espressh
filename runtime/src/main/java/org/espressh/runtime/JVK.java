@@ -363,9 +363,17 @@ public final class JVK implements AutoCloseable {
           .cleanupCompletion()
           .whenComplete(
               (ignored, failure) -> {
-                // A lost frontend closes IO before queuing shutdown; do not mislabel that race as
-                // boot failure.
+                // A lost frontend removes this terminal before esh sees RESOURCE_CLOSED;
+                // do not mislabel that race as a boot/root failure while other VTs remain attached.
+                boolean initialAttached;
+                try {
+                  initialAttached = !terminals.closing(terminal.terminal().id());
+                } catch (KernelException gone) {
+                  if (gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
+                  initialAttached = false;
+                }
                 if (stopping == null
+                    && initialAttached
                     && terminals.attachedCount() > 0
                     && (failure != null
                         || terminal.execution().process().state() == ProcessState.FAILED)) {
