@@ -66,6 +66,12 @@ public final class Esh {
                 } else {
                     var request=command.launch();
                     if(command.background())sys.spawn(request);
+                    else if(ctx.hostMode() && command.usesHostApplet()) {
+                        int code=sys.runApplet(request);
+                        if(code!=0 && code!=130) {
+                            // Error details are already written to stderr by the applet.
+                        }
+                    }
                     else if(!ctx.hostMode() && command.usesAppletWorker())sys.runApplet(request);
                     else {
                         long pid=sys.spawn(request);

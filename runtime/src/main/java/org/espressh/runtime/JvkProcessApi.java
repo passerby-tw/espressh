@@ -416,12 +416,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
         boolean nested = packagedShell != null
             || distribution && request.argv().get(0).equals(ownerDispatcher + ":esh");
         boolean shutdown = distribution && request.argv().get(0).equals(ownerDispatcher + ":shutdown");
-        boolean hostApplet = provider.canRunHost(request) && !nested && !shutdown;
+        boolean hostLifecycle =
+            provider.canRunHost(request) && (nested || shutdown);
         boolean outputApplet =
-            (distribution
-                    && request.redirectsOutput()
-                    && request.argv().get(0).startsWith(ownerDispatcher + ":"))
-                || hostApplet;
+            distribution
+                && request.redirectsOutput()
+                && request.argv().get(0).startsWith(ownerDispatcher + ":");
         var child = table.spawn(caller, request);
         boolean foreground = false;
         try {
@@ -447,7 +447,7 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
             foreground = true;
           }
           var execution =
-              provider.canRunHost(request)
+              hostLifecycle
                   ? provider.startHost(
                       child,
                       profile,
@@ -687,9 +687,11 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
       long foreground = inspectionOwner >= 0 ? inspectionOwner : caller;
       long inspectionTerminal = inspectionOwner >= 0
           ? kernel.processTerminal(inspectionOwner) : terminal;
+      long currentForeground = vts.foreground(inspectionTerminal);
       if (table.inspect(caller).state() != ProcessState.RUNNING
           || inspectionOwner >= 0 && table.inspect(inspectionOwner).state() != ProcessState.RUNNING
-          || vts.foreground(inspectionTerminal) != foreground) {
+          || (currentForeground != foreground
+              && !(inspectionOwner >= 0 && currentForeground == caller))) {
         throw denied("Caller is not running foreground");
       }
     }
@@ -827,10 +829,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
           long foreground = inspectionOwner >= 0 ? inspectionOwner : caller;
           long inspectionTerminal =
               inspectionOwner >= 0 ? kernel.processTerminal(inspectionOwner) : terminal;
+          long currentForeground = vts.foreground(inspectionTerminal);
           if (table.inspect(caller).state() != ProcessState.RUNNING
               || inspectionOwner >= 0
                   && table.inspect(inspectionOwner).state() != ProcessState.RUNNING
-              || vts.foreground(inspectionTerminal) != foreground) {
+              || (currentForeground != foreground
+                  && !(inspectionOwner >= 0 && currentForeground == caller))) {
             throw denied("Caller is not running foreground");
           }
         }
@@ -866,7 +870,74 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
 
       @Override
       public int runApplet(org.espressh.api.LaunchRequestDto request) {
-        return JvkProcessApi.this.runApplet(toLaunchRequest(request));
+        LaunchRequest launch = toLaunchRequest(request);
+        if (!provider.canRunHost(launch)) {
+          return JvkProcessApi.this.runApplet(launch);
+        }
+        return runHostApplet(launch);
+      }
+
+      private int runHostApplet(LaunchRequest request) {
+        processAuthorized();
+        rejectLifecycleRedirection(request);
+        long childPid;
+        synchronized (table) {
+          processAuthorized();
+          RuntimeProfile profile = profile(request.runtimeId());
+          var output = effectiveIo;
+          if (output == null) throw denied("Caller IO is not initialized");
+          boolean interactive = !request.redirectsOutput();
+          var child = table.spawn(caller, request);
+          childPid = child.pid();
+          boolean foreground = false;
+          try {
+            var childApi =
+                new JvkProcessApi(table, provider, profiles, vts, -1, child.pid(), false);
+            childApi.appletInspection = true;
+            childApi.inspectionOwner = caller;
+            childApi.kernel = kernel;
+            if (interactive) {
+              vts.pushForeground(terminal, caller, child.pid());
+              foreground = true;
+            }
+            ProcessIo childIo =
+                interactive
+                    ? vts.processIo(terminal, child.pid())
+                    : ProcessIo.background(output.out(), output.err());
+            var execution = provider.startHost(child, profile, childIo, childApi);
+            var restored =
+                interactive
+                    ? execution
+                        .cleanupCompletion()
+                        .whenComplete(
+                            (unused, failure) -> {
+                              if (failure == null) {
+                                vts.releaseProcessIo(terminal, child.pid());
+                                vts.foregroundCompleted(terminal, child.pid());
+                              }
+                            })
+                    : execution.cleanupCompletion();
+            children.put(child.pid(), restored);
+          } catch (RuntimeException failure) {
+            if (foreground) {
+              vts.releaseProcessIo(terminal, child.pid());
+              vts.foregroundCompleted(terminal, child.pid());
+            }
+            if (!child.state().terminal()) {
+              child.requestStop();
+              child.confirm(
+                  ProcessOutcome.failed(ErrorCode.START_FAILED, "Host applet start failed"));
+            }
+            throw failure;
+          }
+        }
+        var outcome = JvkProcessApi.this.waitOutcome(childPid);
+        if (outcome.state() == ProcessState.FAILED) {
+          throw new KernelException(
+              outcome.error() != null ? outcome.error() : ErrorCode.START_FAILED,
+              outcome.message());
+        }
+        return outcome.state() == ProcessState.CANCELLED ? 130 : outcome.exitCode();
       }
 
       private LaunchRequest toLaunchRequest(org.espressh.api.LaunchRequestDto dto) {

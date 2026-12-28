@@ -144,6 +144,55 @@ public final class JVK implements AutoCloseable {
     }
   }
 
+  /** Boot-time direct HostRuntime shell (PID 1 attached to the initial Host console). */
+  public TerminalExecution startInitTerminal(
+      LaunchRequest request,
+      boolean hostConsole,
+      VirtualTerminalService.Size size,
+      OutputStream out,
+      OutputStream err,
+      int capacity) {
+    synchronized (processes) {
+      var profile = runtimes.forLaunch(request.runtimeId());
+      var process = processes.createInit(request);
+      VirtualTerminalService.Terminal vt = null;
+      try {
+        vt = terminals.attach(process.pid(), hostConsole, size, out, err, capacity);
+        var attached = vt;
+        terminalOwners.put(process.pid(), vt.id());
+        var io = terminals.processIo(vt.id(), process.pid());
+        var sys = bind(process.pid(), vt.id(), true).forShell(this);
+        var execution = provider.startHost(process, profile, io, sys);
+        var created = new TerminalExecution(vt, execution);
+        initialTerminal = created;
+        execution
+            .cleanupCompletion()
+            .whenComplete(
+                (ignored, failure) -> {
+                  if (terminalCloses.containsKey(process.pid())) {
+                    controls.execute(() -> finishTerminalClose(process.pid(), failure));
+                  } else {
+                    try {
+                      if (!terminals.closing(attached.id())) frontendLost(attached.frontendId());
+                    } catch (KernelException gone) {
+                      if (gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
+                    }
+                  }
+                });
+        return created;
+      } catch (RuntimeException failure) {
+        if (vt != null) {
+          terminals.lost(vt.frontendId());
+        }
+        terminalOwners.remove(process.pid());
+        if (!process.state().terminal()) {
+          process.confirm(ProcessOutcome.failed(ErrorCode.START_FAILED, "Terminal start failed"));
+        }
+        throw failure;
+      }
+    }
+  }
+
   /** Trusted Host assembly entry; not a new sys member or Guest terminal capability. */
   public record TerminalExecution(
       VirtualTerminalService.Terminal terminal, EspressoRuntimeProvider.Execution execution) {}

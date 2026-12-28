@@ -570,11 +570,23 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
       ProcessOutcome result = null;
       boolean entryStarted = false;
       try {
+        LaunchRequest request = process.request();
         synchronized (this) {
           if (stop) throw new StoppedBeforeEntry();
-          if (hostMode && sys instanceof JvkProcessApi api) {
+        }
+        try {
+          io = io.redirectOutputs(request);
+          if (sys instanceof JvkProcessApi api) {
             api.bindProcessIo(io, environment::snapshot);
           }
+        } catch (java.io.IOException | SecurityException failure) {
+          throw new KernelException(
+              ErrorCode.START_FAILED,
+              "Cannot open redirected output: " + failure.getMessage(),
+              failure);
+        }
+        synchronized (this) {
+          if (stop) throw new StoppedBeforeEntry();
           process.running();
           entryStarted = true;
           ready.complete(null);
@@ -592,9 +604,13 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
           result = ProcessOutcome.cancelled(false);
         } else {
           result =
-              ProcessOutcome.failed(
-                  entryStarted ? ErrorCode.START_FAILED : ErrorCode.ENTRY_NOT_FOUND,
-                  entryStarted ? "Host JBox execution failed" : "Host JBox initialization failed");
+              e instanceof KernelException ke
+                  ? ProcessOutcome.failed(ke.code(), ke.getMessage())
+                  : ProcessOutcome.failed(
+                      entryStarted ? ErrorCode.START_FAILED : ErrorCode.ENTRY_NOT_FOUND,
+                      entryStarted
+                          ? "Host JBox execution failed"
+                          : "Host JBox initialization failed");
         }
       } finally {
         try {

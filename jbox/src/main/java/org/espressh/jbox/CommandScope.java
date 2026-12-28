@@ -6,7 +6,11 @@ import java.util.Objects;
 
 /** One cooperative applet invocation inside this JVM/Context, never a process or signal. */
 final class CommandScope implements AutoCloseable {
+  // Host JVPs run concurrently on separate threads and bind via ThreadLocal.
+  // Guest worker Contexts run one applet at a time and receive interruptApplet() from a Host
+  // control thread, so managed begin/interrupt/end also publish activeGuest.
   private static final ThreadLocal<CommandScope> ACTIVE = new ThreadLocal<>();
+  private static volatile CommandScope activeGuest;
 
   private final long generation;
   private final boolean managed;
@@ -20,27 +24,31 @@ final class CommandScope implements AutoCloseable {
 
   static synchronized void begin(long generation) {
     if (generation <= 0) throw new IllegalArgumentException("Invalid applet generation");
-    if (ACTIVE.get() != null) throw new IllegalStateException("Applet invocation already active");
-    ACTIVE.set(new CommandScope(generation, true));
+    if (activeGuest != null) throw new IllegalStateException("Applet invocation already active");
+    CommandScope scope = new CommandScope(generation, true);
+    activeGuest = scope;
+    ACTIVE.set(scope);
   }
 
   static synchronized boolean interrupt(long generation) {
-    CommandScope scope = ACTIVE.get();
+    CommandScope scope = activeGuest;
     if (scope == null || scope.generation != generation || scope.finished) return false;
     scope.cancelled = true;
     return true;
   }
 
   static synchronized void end(long generation) {
-    CommandScope scope = ACTIVE.get();
+    CommandScope scope = activeGuest;
     if (scope == null || scope.generation != generation) return;
     if (scope.entered && !scope.finished)
       throw new IllegalStateException("Applet invocation has not returned");
+    activeGuest = null;
     ACTIVE.remove();
   }
 
   static CommandScope enter() {
-    CommandScope scope = ACTIVE.get();
+    CommandScope scope = activeGuest;
+    if (scope == null) scope = ACTIVE.get();
     if (scope == null) {
       scope = new CommandScope(0, false);
       ACTIVE.set(scope);
@@ -52,11 +60,13 @@ final class CommandScope implements AutoCloseable {
   }
 
   static CommandScope current() {
-    return ACTIVE.get();
+    CommandScope scope = ACTIVE.get();
+    return scope != null ? scope : activeGuest;
   }
 
   static void check() {
     CommandScope scope = ACTIVE.get();
+    if (scope == null) scope = activeGuest;
     if (scope != null) scope.checkCancelled();
     else if (Thread.currentThread().isInterrupted()) throw new Interrupted();
   }
@@ -84,31 +94,33 @@ final class CommandScope implements AutoCloseable {
   static InputStream input(InputStream source) {
     Objects.requireNonNull(source);
     CommandScope scope = ACTIVE.get();
+    if (scope == null) scope = activeGuest;
     if (scope == null) return source;
+    final CommandScope bound = scope;
     return new InputStream() {
       @Override
       public int read() throws IOException {
-        scope.checkCancelled();
+        bound.checkCancelled();
         try {
           int value = source.read();
-          scope.checkCancelled();
+          bound.checkCancelled();
           return value;
         } catch (IOException failure) {
-          scope.checkCancelled();
+          bound.checkCancelled();
           throw failure;
         }
       }
 
       @Override
       public int read(byte[] bytes, int offset, int length) throws IOException {
-        scope.checkCancelled();
+        bound.checkCancelled();
         try {
           int count = source.read(bytes, offset, length);
-          scope.checkCancelled();
+          bound.checkCancelled();
           return count;
         } catch (IOException failure) {
           // EspressoLibs can translate the Host read abort into plain Guest IOException.
-          scope.checkCancelled();
+          bound.checkCancelled();
           throw failure;
         }
       }
@@ -120,7 +132,10 @@ final class CommandScope implements AutoCloseable {
   public void close() {
     synchronized (this) {
       finished = true;
-      if (!managed && ACTIVE.get() == this) ACTIVE.remove();
+      if (!managed) {
+        if (ACTIVE.get() == this) ACTIVE.remove();
+        if (activeGuest == this) activeGuest = null;
+      }
     }
   }
 

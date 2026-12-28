@@ -46,7 +46,13 @@ public final class HostLauncher {
                 console.start();
                 var plan=prepared.boot();var argv=new ArrayList<String>();
                 argv.add(prepared.entryClass()+":"+plan.target());argv.addAll(plan.arguments());
-                var execution=kernel.startInit(new LaunchRequest("host",argv,plan.cwd(),plan.environment(),List.of(plan.artifact())));
+                var launch=new LaunchRequest("host",argv,plan.cwd(),plan.environment(),List.of(plan.artifact()));
+                EspressoRuntimeProvider.Execution execution;
+                if(hostJboxBoot && plan.target().equals("esh")) {
+                    execution=kernel.startInitTerminal(launch,true,new VirtualTerminalService.Size(80,24),System.out,System.err,8192).execution();
+                } else {
+                    execution=kernel.startInit(launch);
+                }
                 execution.cleanupCompletion().get();
                 var outcome=execution.process().await();
                 var stopped=kernel.requestShutdown(java.time.Duration.ofSeconds(10)).get();
