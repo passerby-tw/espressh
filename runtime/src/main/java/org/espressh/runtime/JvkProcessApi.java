@@ -464,8 +464,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
                       childApi);
           var restored = nested ? execution.cleanupCompletion().whenComplete((unused, failure) -> {
             if (failure == null) {
-              vts.releaseProcessIo(terminal, child.pid());
-              vts.foregroundCompleted(terminal, child.pid());
+              try {
+                vts.releaseProcessIo(terminal, child.pid());
+                vts.foregroundCompleted(terminal, child.pid());
+              } catch (KernelException gone) {
+                if (gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
+              }
             }
           }) : execution.cleanupCompletion();
           children.put(child.pid(), restored);
@@ -905,8 +909,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
                     .whenComplete(
                         (unused, failure) -> {
                           if (failure == null) {
-                            vts.releaseProcessIo(terminal, child.pid());
-                            vts.foregroundCompleted(terminal, child.pid());
+                            try {
+                              vts.releaseProcessIo(terminal, child.pid());
+                              vts.foregroundCompleted(terminal, child.pid());
+                            } catch (KernelException gone) {
+                              if (gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
+                            }
                           }
                         });
             children.put(child.pid(), restored);
