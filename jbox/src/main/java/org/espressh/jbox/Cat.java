@@ -2,6 +2,7 @@ package org.espressh.jbox;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -9,6 +10,10 @@ import java.util.List;
 
 final class Cat {
   static int run(Path cwd, String[] args) {
+    return run(cwd, args, System.in, System.out, System.err);
+  }
+
+  static int run(Path cwd, String[] args, InputStream in, PrintStream out, PrintStream err) {
     List<String> files = new ArrayList<>();
     boolean options = true;
     for (String arg : args) {
@@ -18,7 +23,7 @@ final class Cat {
         continue;
       }
       if (options && arg.startsWith("-") && !arg.equals("-")) {
-        System.err.println("cat: unsupported option: " + arg);
+        err.println("cat: unsupported option: " + arg);
         return 2;
       }
       files.add(arg);
@@ -28,24 +33,24 @@ final class Cat {
     for (String file : files) {
       CommandScope.check();
       try {
-        if (file.equals("-")) copy(CommandScope.input(System.in));
+        if (file.equals("-")) copy(CommandScope.input(in), out);
         else
           try (InputStream input = Files.newInputStream(cwd.resolve(file))) {
-            copy(input);
+            copy(input, out);
           }
       } catch (IOException failure) {
         CommandScope.check();
-        System.err.println("cat: " + file + ": " + failure.getMessage());
+        err.println("cat: " + file + ": " + failure.getMessage());
         status = 1;
       }
     }
     CommandScope.check();
-    System.out.flush();
+    out.flush();
     CommandScope.check();
     return status;
   }
 
-  private static void copy(InputStream input) throws IOException {
+  private static void copy(InputStream input, PrintStream out) throws IOException {
     // ChannelInputStream.transferTo probes an unsupported native file type in
     // EspressoLibs. Standard bulk reads preserve streaming without that fast path.
     byte[] buffer = new byte[8192];
@@ -54,7 +59,7 @@ final class Cat {
       int length = input.read(buffer);
       CommandScope.check();
       if (length == -1) return;
-      System.out.write(buffer, 0, length);
+      out.write(buffer, 0, length);
       CommandScope.check();
     }
   }

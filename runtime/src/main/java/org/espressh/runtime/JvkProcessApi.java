@@ -416,8 +416,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
         boolean nested = packagedShell != null
             || distribution && request.argv().get(0).equals(ownerDispatcher + ":esh");
         boolean shutdown = distribution && request.argv().get(0).equals(ownerDispatcher + ":shutdown");
-        boolean outputApplet = distribution && request.redirectsOutput()
-            && request.argv().get(0).startsWith(ownerDispatcher + ":");
+        boolean hostApplet = provider.canRunHost(request) && !nested && !shutdown;
+        boolean outputApplet =
+            (distribution
+                    && request.redirectsOutput()
+                    && request.argv().get(0).startsWith(ownerDispatcher + ":"))
+                || hostApplet;
         var child = table.spawn(caller, request);
         boolean foreground = false;
         try {
@@ -442,9 +446,22 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
             vts.pushForeground(terminal, caller, child.pid());
             foreground = true;
           }
-          var execution = provider.start(child, profile,
-              nested ? vts.processIo(terminal, child.pid())
-                  : ProcessIo.background(output.out(), output.err()), childApi);
+          var execution =
+              provider.canRunHost(request)
+                  ? provider.startHost(
+                      child,
+                      profile,
+                      nested
+                          ? vts.processIo(terminal, child.pid())
+                          : ProcessIo.background(output.out(), output.err()),
+                      childApi)
+                  : provider.start(
+                      child,
+                      profile,
+                      nested
+                          ? vts.processIo(terminal, child.pid())
+                          : ProcessIo.background(output.out(), output.err()),
+                      childApi);
           var restored = nested ? execution.cleanupCompletion().whenComplete((unused, failure) -> {
             if (failure == null) {
               vts.releaseProcessIo(terminal, child.pid());
@@ -736,6 +753,145 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
     if (w != null) {
       w.interrupt();
     }
+  }
+
+  org.espressh.api.JvkSystem toHostSystem() {
+    JvkProcessApi self = this;
+    return new org.espressh.api.JvkSystem() {
+      @Override
+      public org.espressh.api.TerminalCreationDto createTerminal(
+          org.espressh.api.LaunchRequestDto request) {
+        synchronized (self) {
+          if (initKernel == null) throw denied("Terminal creation not granted");
+          var launch = toLaunchRequest(request);
+          var created = initKernel.createTerminal(caller, launch);
+          return new org.espressh.api.TerminalCreationDto(
+              created.terminal().id(), created.execution().process().pid());
+        }
+      }
+
+      @Override
+      public void awaitShutdown() {
+        if (initKernel == null) throw denied("Shutdown wait not granted");
+        JvkProcessApi.this.awaitShutdown();
+      }
+
+      @Override
+      public void requestShutdown() {
+        JvkProcessApi.this.requestShutdown();
+      }
+
+      @Override
+      public org.espressh.api.TerminalStateDto terminalState() {
+        authorize();
+        return new org.espressh.api.TerminalStateDto(vts.root(terminal) == caller);
+      }
+
+      @Override
+      public boolean tryCloseTerminal() {
+        authorize();
+        if (kernel == null) throw denied("JVK lifecycle not granted");
+        return kernel.tryCloseTerminal(caller, terminal);
+      }
+
+      @Override
+      public boolean kill(long pid) {
+        if (pid <= 0) throw new KernelException(ErrorCode.CONFIG_ERROR, "Expected a positive PID");
+        return JvkProcessApi.this.kill(pid);
+      }
+
+      @Override
+      public org.espressh.api.RuntimeSnapshotDto runtimeList() {
+        authorize();
+        if (kernel == null) throw denied("Runtime query not granted");
+        var list =
+            kernel.runtimeProfiles().stream()
+                .map(
+                    p ->
+                        new org.espressh.api.RuntimeInfoDto(
+                            p.id(), p.version(), p.vendor(), p.javaHome().toString()))
+                .toList();
+        return new org.espressh.api.RuntimeSnapshotDto(
+            System.getProperty("java.version"),
+            System.getProperty("java.home"),
+            kernel.espressoVersion(),
+            list);
+      }
+
+      @Override
+      public List<org.espressh.api.ProcessInfoDto> processList() {
+        synchronized (self) {
+          if (closed || (!allowed && !appletInspection)) {
+            throw denied("Process inspection not granted");
+          }
+          long foreground = inspectionOwner >= 0 ? inspectionOwner : caller;
+          long inspectionTerminal =
+              inspectionOwner >= 0 ? kernel.processTerminal(inspectionOwner) : terminal;
+          if (table.inspect(caller).state() != ProcessState.RUNNING
+              || inspectionOwner >= 0
+                  && table.inspect(inspectionOwner).state() != ProcessState.RUNNING
+              || vts.foreground(inspectionTerminal) != foreground) {
+            throw denied("Caller is not running foreground");
+          }
+        }
+        return table.records().stream()
+            .map(
+                p ->
+                    new org.espressh.api.ProcessInfoDto(
+                        p.pid(),
+                        p.parentPid(),
+                        kernel == null
+                            ? (p.pid() == caller ? terminal : -1L)
+                            : kernel.processTerminal(p.pid()),
+                        p.state().name(),
+                        p.request().runtimeId(),
+                        String.join(" ", p.request().argv())))
+            .toList();
+      }
+
+      @Override
+      public long spawn(org.espressh.api.LaunchRequestDto request) {
+        return JvkProcessApi.this.spawn(toLaunchRequest(request));
+      }
+
+      @Override
+      public org.espressh.api.ProcessOutcomeDto waitOutcome(long pid) {
+        var o = JvkProcessApi.this.waitOutcome(pid);
+        return new org.espressh.api.ProcessOutcomeDto(
+            o.state().name(),
+            o.exitCode(),
+            o.error() == null ? "" : o.error().name(),
+            o.message() == null ? "" : o.message());
+      }
+
+      @Override
+      public int runApplet(org.espressh.api.LaunchRequestDto request) {
+        return JvkProcessApi.this.runApplet(toLaunchRequest(request));
+      }
+
+      private LaunchRequest toLaunchRequest(org.espressh.api.LaunchRequestDto dto) {
+        if (dto.environmentKeys.length != dto.environmentValues.length) {
+          throw new KernelException(
+              ErrorCode.CONFIG_ERROR, "Mismatched environment keys and values");
+        }
+        Map<String, String> env = new LinkedHashMap<>();
+        for (int i = 0; i < dto.environmentKeys.length; i++) {
+          env.put(dto.environmentKeys[i], dto.environmentValues[i]);
+        }
+        List<Path> cp = new ArrayList<>(dto.classpath.length);
+        for (String item : dto.classpath) cp.add(Path.of(item));
+        return new LaunchRequest(
+            dto.runtimeId,
+            List.of(dto.argv),
+            Path.of(dto.cwd),
+            env,
+            cp,
+            dto.stdoutPath == null ? null : Path.of(dto.stdoutPath),
+            dto.stdoutAppend,
+            dto.stderrPath == null ? null : Path.of(dto.stderrPath),
+            dto.stderrAppend);
+      }
+    };
   }
 
   @Override

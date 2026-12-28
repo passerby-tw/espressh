@@ -1,20 +1,25 @@
 package org.espressh.jbox;
 
+import java.io.PrintStream;
 import org.espressh.api.RuntimeSnapshotDto;
 
 final class RuntimeView {
   static void display(RuntimeSnapshotDto snapshot, String current) {
-    System.out.println(
+    display(snapshot, current, System.out);
+  }
+
+  static void display(RuntimeSnapshotDto snapshot, String current, PrintStream out) {
+    out.println(
         "Host JDK: "
             + snapshot.hostVersion()
             + " "
             + snapshot.hostJavaHome());
-    System.out.println(
+    out.println(
         "Espresso: " + snapshot.espressoVersion());
-    System.out.println("ID\tVERSION\tVENDOR\tJAVA_HOME\tSELECTION");
+    out.println("ID\tVERSION\tVENDOR\tJAVA_HOME\tSELECTION");
     for (var row : snapshot.runtimes()) {
       String id = row.id();
-      System.out.println(
+      out.println(
           id
               + "\t"
               + row.version()
@@ -25,5 +30,6 @@ final class RuntimeView {
               + "\t"
               + (id.equals(current) ? "[current]" : ""));
     }
+    out.flush();
   }
 }

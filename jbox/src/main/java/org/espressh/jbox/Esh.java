@@ -6,23 +6,28 @@ import java.nio.file.*;
 import java.util.*;
 import org.espressh.api.JvkSystem;
 
-/** Guest shell: parsing and shell-local state stay here; execution goes through sys. */
+/** Managed shell: parsing and shell-local state stay here; execution goes through sys. */
 public final class Esh {
     private Esh() {}
     public static void main(String[] args) throws Exception {
-        var cp=CommandClasspath.parse(System.getProperty("java.class.path"),true);
-        Path cwd=Path.of(System.getProperty("user.dir"));
-        var state=new ShellState(cwd,Path.of(System.getenv().getOrDefault("HOME",System.getProperty("user.home"))),System.getenv(),cp,System.getProperty("espressh.runtime"));
-        boolean nested=!rootTerminal();
+        run(args, JBoxContext.guest());
+    }
+    static void run(String[] args, JBoxContext ctx) throws Exception {
+        var sys=ctx.sys();
+        var out=ctx.out();
+        var err=ctx.err();
+        var home=Path.of(ctx.env().getOrDefault("HOME",System.getProperty("user.home")));
+        var state=new ShellState(ctx.cwd(),home,ctx.env(),ctx.classpath(),ctx.runtimeId());
+        boolean nested=!rootTerminal(sys);
         if(!nested){systemConfig("profile",state);userConfig("esh_profile",state);}
         systemConfig("eshrc",state);userConfig(".eshrc",state);
         var resolver=new CommandResolver();
-        var input=new ShellInput(System.in);
+        var input=new ShellInput(ctx.in());
         prompt: while(true) {
-            System.out.print("esh> ");System.out.flush();
+            out.print("esh> ");out.flush();
             ByteArrayOutputStream line=new ByteArrayOutputStream();int value;
             while((value=input.read())!=-1&&value!='\n'&&value!='\r') {
-                if(value==3){line.reset();System.out.println();System.out.flush();continue prompt;}
+                if(value==3){line.reset();out.println();out.flush();continue prompt;}
                 ShellInput.append(line,value);
             }
             if(value==-1)return; // Transport EOF does not define a keyboard exit binding.
@@ -32,8 +37,8 @@ public final class Esh {
                 if(command.launch()==null) {
                     if(command.builtin().isEmpty())continue;
                     if(command.builtin().equals("exit")) {
-                        if(!rootTerminal() || JvkSystem.current().tryCloseTerminal())return;
-                        if(confirmShutdown(input)){JvkSystem.current().requestShutdown();return;}
+                        if(!rootTerminal(sys) || sys.tryCloseTerminal())return;
+                        if(confirmShutdown(input,out)){sys.requestShutdown();return;}
                     } else if(command.builtin().equals("kill")) {
                         var words=command.words();
                         long pid;
@@ -44,35 +49,39 @@ public final class Esh {
                         } catch(NumberFormatException invalid) {
                             throw new ShellException(ShellException.CONFIG_ERROR,"CONFIG_ERROR: Usage: kill <positive PID>; signals such as -9 are not supported");
                         }
-                        boolean accepted=JvkSystem.current().kill(pid);
-                        System.out.println("kill: "+pid+(accepted?" stop request accepted":" process already ended"));
+                        boolean accepted=sys.kill(pid);
+                        out.println("kill: "+pid+(accepted?" stop request accepted":" process already ended"));
+                        out.flush();
                     } else if(List.of("cd","set","export","alias").contains(command.builtin())) {
                         state.configure(text);
                         if((command.builtin().equals("set") && command.words().size()==1)
                            || (command.builtin().equals("export") && (command.words().size()==1
-                               || command.words().size()==2 && command.words().get(1).equals("-p"))))
-                            System.out.print(state.displayVariables(command.builtin().equals("export")));
+                               || command.words().size()==2 && command.words().get(1).equals("-p")))) {
+                            out.print(state.displayVariables(command.builtin().equals("export")));
+                            out.flush();
+                        }
                     }
-                    else if(command.builtin().equals("runat --list")) RuntimeView.display(JvkSystem.current().runtimeList(),state.runtimeId());
+                    else if(command.builtin().equals("runat --list")) RuntimeView.display(sys.runtimeList(),state.runtimeId(),out);
                     else throw new ShellException(ShellException.COMMAND_NOT_AVAILABLE,"Command not connected: "+text);
                 } else {
                     var request=command.launch();
-                    if(command.background())JvkSystem.current().spawn(request);
-                    else if(command.usesAppletWorker())JvkSystem.current().runApplet(request);
+                    if(command.background())sys.spawn(request);
+                    else if(!ctx.hostMode() && command.usesAppletWorker())sys.runApplet(request);
                     else {
-                        long pid=JvkSystem.current().spawn(request);
-                        var result=JvkSystem.current().waitOutcome(pid);
+                        long pid=sys.spawn(request);
+                        var result=sys.waitOutcome(pid);
                         if(result.state().equals("FAILED")) {
                             String error=result.error();
                             String message=result.message();
-                            System.err.println("COMMAND_FAILED: "+error+(message.isBlank()?"":": "+message));
+                            err.println("COMMAND_FAILED: "+error+(message.isBlank()?"":": "+message));
+                            err.flush();
                         }
                     }
                 }
             } catch(Exception failure) {
                 Throwable cause=failure;while(cause.getCause()!=null)cause=cause.getCause();
                 if(String.valueOf(cause.getMessage()).contains("SOURCE_CLOSED: caller stopped"))return;
-                System.err.println("COMMAND_FAILED: "+cause.getMessage());System.err.flush();
+                err.println("COMMAND_FAILED: "+cause.getMessage());err.flush();
             }
         }
     }
@@ -95,15 +104,15 @@ public final class Esh {
         }
         StartupFiles.execute(path.toString(),text,state::configure);
     }
-    private static boolean rootTerminal() {
-        return JvkSystem.current().terminalState().root();
+    private static boolean rootTerminal(JvkSystem sys) {
+        return sys.terminalState().root();
     }
-    private static boolean confirmShutdown(ShellInput input)throws IOException {
+    private static boolean confirmShutdown(ShellInput input, PrintStream out)throws IOException {
         while(true){
-            System.out.print("Shut down Espressh and stop all running programs? [Y/n] ");System.out.flush();
+            out.print("Shut down Espressh and stop all running programs? [Y/n] ");out.flush();
             ByteArrayOutputStream reply=new ByteArrayOutputStream();int value;
             while((value=input.read())!=-1&&value!='\n'&&value!='\r'){
-                if(value==3){System.out.println();return false;}
+                if(value==3){out.println();out.flush();return false;}
                 ShellInput.append(reply,value);
             }
             if(value==-1)throw new EOFException("Frontend transport lost during exit confirmation");

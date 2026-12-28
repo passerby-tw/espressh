@@ -1,16 +1,20 @@
 package org.espressh.jbox;
 
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.file.*;
 import java.nio.file.attribute.*;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/** Host filesystem metadata read in Guest; relative operands use command CWD. */
+/** Filesystem metadata read; relative operands use command CWD. */
 final class Listing {
     private record Entry(Path path,BasicFileAttributes basic) {}
     static int run(Path cwd,String[] args) {
+        return run(cwd,args,System.out,System.err);
+    }
+    static int run(Path cwd,String[] args,PrintStream out,PrintStream err) {
         boolean detailed=false,time=false,options=true;
         var operands=new ArrayList<String>();
         for(String arg:args) {
@@ -20,7 +24,7 @@ final class Listing {
                 for(char option:arg.substring(1).toCharArray()) {
                     if(option=='l')detailed=true;
                     else if(option=='t')time=true;
-                    else {System.err.println("ls: unsupported option: -"+option);return 2;}
+                    else {err.println("ls: unsupported option: -"+option);return 2;}
                 }
             } else operands.add(arg);
         }
@@ -32,13 +36,13 @@ final class Listing {
             try {
                 var entries=new ArrayList<Entry>();
                 if(Files.isDirectory(path)) {
-                    if(operands.size()>1)System.out.println(operand+":");
+                    if(operands.size()>1)out.println(operand+":");
                     try(var children=Files.list(path)) {
                         for(Path child:children.toList()) {
                             CommandScope.check();
                             if(child.getFileName().toString().startsWith("."))continue;
                             try {entries.add(read(child));}
-                            catch(IOException failure){CommandScope.check();diagnose(child.toString(),failure);status=1;}
+                            catch(IOException failure){CommandScope.check();diagnose(err,child.toString(),failure);status=1;}
                         }
                     }
                 } else entries.add(read(path));
@@ -47,19 +51,20 @@ final class Listing {
                 entries.sort(order);
                 for(Entry entry:entries) {
                     CommandScope.check();
-                    try {System.out.println(detailed?longLine(entry):entry.path().getFileName().toString());}
-                    catch(IOException failure){CommandScope.check();diagnose(entry.path().toString(),failure);status=1;}
+                    try {out.println(detailed?longLine(entry):entry.path().getFileName().toString());}
+                    catch(IOException failure){CommandScope.check();diagnose(err,entry.path().toString(),failure);status=1;}
                 }
-            } catch(IOException failure){CommandScope.check();diagnose(operand,failure);status=1;}
+            } catch(IOException failure){CommandScope.check();diagnose(err,operand,failure);status=1;}
         }
         CommandScope.check();
+        out.flush();
         return status;
     }
     private static Entry read(Path path)throws IOException {
         return new Entry(path,Files.readAttributes(path,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS));
     }
-    private static void diagnose(String path,IOException failure) {
-        System.err.println("ls: "+(failure instanceof NoSuchFileException?"Not found: ":"Cannot access: ")+path
+    private static void diagnose(PrintStream err,String path,IOException failure) {
+        err.println("ls: "+(failure instanceof NoSuchFileException?"Not found: ":"Cannot access: ")+path
             +(failure instanceof NoSuchFileException?"":" ("+failure.getMessage()+")"));
     }
     private static String longLine(Entry entry)throws IOException {

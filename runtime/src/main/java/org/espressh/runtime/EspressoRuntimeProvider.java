@@ -23,10 +23,28 @@ import static org.espressh.runtime.ExecutionTiming.Phase.*;
  */
 public final class EspressoRuntimeProvider implements AutoCloseable {
   private static final boolean TRACE_WORKERS = Boolean.getBoolean("espressh.worker.trace");
-  private final Engine engine;
+  private Engine engine;
+  private final Path bootstrapClasspath;
+  private final boolean hostJboxBoot;
+
+  boolean engineInitialized() {
+    synchronized (this) {
+      return engine != null;
+    }
+  }
 
   String engineVersion() {
-    return engine.getVersion();
+    synchronized (this) {
+      return engine == null ? "not initialized" : engine.getVersion();
+    }
+  }
+
+  private synchronized Engine engine() {
+    if (closed) throw new KernelException(ErrorCode.RESOURCE_CLOSED, "Provider is closed");
+    if (engine == null) {
+      engine = newEngine();
+    }
+    return engine;
   }
 
   private static Engine newEngine() {
@@ -104,15 +122,64 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
 
   EspressoRuntimeProvider(
       Path bootstrapClasspath, java.util.function.Consumer<Execution> onStarted) {
+    this(bootstrapClasspath, onStarted, false);
+  }
+
+  EspressoRuntimeProvider(
+      Path bootstrapClasspath,
+      java.util.function.Consumer<Execution> onStarted,
+      boolean hostJboxBoot) {
     this.onStarted = Objects.requireNonNull(onStarted);
-    this.guestClasspath = GuestClasspath.open(Objects.requireNonNull(bootstrapClasspath));
+    this.bootstrapClasspath = Objects.requireNonNull(bootstrapClasspath).toAbsolutePath();
+    this.hostJboxBoot = hostJboxBoot;
+    this.guestClasspath = GuestClasspath.open(bootstrapClasspath);
+    if (!hostJboxBoot) {
+      try {
+        this.engine = newEngine();
+      } catch (RuntimeException | Error failure) {
+        try { guestClasspath.close(); }
+        catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+        throw failure;
+      }
+    }
+  }
+
+  boolean canRunHost(LaunchRequest request) {
+    return hostJboxBoot
+        && HostRuntime.isBuiltInJboxRequest(request)
+        && sameDistribution(List.of(bootstrapClasspath), request.classpath());
+  }
+
+  public synchronized Execution startHost(
+      ProcessRecord process, RuntimeProfile profile, ProcessIo io, Object sys) {
+    Objects.requireNonNull(process);
+    Objects.requireNonNull(profile);
+    Objects.requireNonNull(io);
+    Objects.requireNonNull(sys);
+    if (closed) throw new KernelException(ErrorCode.RESOURCE_CLOSED, "Provider is closed");
+    if (!hostJboxBoot || !canRunHost(process.request())) {
+      throw new KernelException(ErrorCode.ACCESS_DENIED, "HostRuntime is restricted to boot-time built-in JBox");
+    }
+    if (executions.containsKey(process.pid()))
+      throw new KernelException(ErrorCode.INVALID_STATE, "PID already has an execution");
+    process.starting();
+    Execution execution = new Execution(process, profile, io, sys, false, true);
+    executions.put(process.pid(), execution);
     try {
-      this.engine = newEngine();
+      execution.worker.start();
     } catch (RuntimeException | Error failure) {
-      try { guestClasspath.close(); }
-      catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+      executions.remove(process.pid(), execution);
+      process.confirm(
+          ProcessOutcome.failed(ErrorCode.START_FAILED, "Host execution worker did not start"));
+      try {
+        io.close();
+      } catch (Exception closeFailure) {
+        failure.addSuppressed(closeFailure);
+      }
       throw failure;
     }
+    onStarted.accept(execution);
+    return execution;
   }
 
   List<Path> distributionClasspath(List<Path> application) {
@@ -193,6 +260,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
     private final Thread worker;
     private final CompletableFuture<Void> cleanup = new CompletableFuture<>();
     private final boolean appletWorker;
+    private final boolean hostMode;
     private final LinkedBlockingQueue<AppletCommand> commands = new LinkedBlockingQueue<>();
     private volatile AppletCommand activeCommand;
     private volatile Value cooperativeDispatcher;
@@ -213,16 +281,27 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
         ProcessIo io,
         Object sys,
         boolean appletWorker) {
+      this(process, profile, io, sys, appletWorker, false);
+    }
+
+    private Execution(
+        ProcessRecord process,
+        RuntimeProfile profile,
+        ProcessIo io,
+        Object sys,
+        boolean appletWorker,
+        boolean hostMode) {
       this.process = process;
       this.profile = profile;
       this.io = io;
       this.sys = sys;
       this.graphics = new org.espressh.runtime.graphics.HostGraphicsService(process.pid());
       this.appletWorker = appletWorker;
+      this.hostMode = hostMode;
       environment =
           new org.espressh.runtime.substitutions.EnvSubstitution.EnvironmentState(
               process.request().environment());
-      worker = new Thread(this::run, "jvp-" + process.pid());
+      worker = new Thread(hostMode ? this::runHost : this::run, "jvp-" + process.pid());
     }
 
     public ProcessRecord process() {
@@ -439,6 +518,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
       } finally {
         try {
           if (active != null) closeContext(active, true);
+          else if (hostMode) worker.interrupt();
         } finally {
           graphics.close();
         }
@@ -486,6 +566,59 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
       if (includeCaller) new Exception("Worker stop request origin").printStackTrace(System.err);
     }
 
+    private void runHost() {
+      ProcessOutcome result = null;
+      boolean entryStarted = false;
+      try {
+        synchronized (this) {
+          if (stop) throw new StoppedBeforeEntry();
+          if (hostMode && sys instanceof JvkProcessApi api) {
+            api.bindProcessIo(io, environment::snapshot);
+          }
+          process.running();
+          entryStarted = true;
+          ready.complete(null);
+        }
+        int exitCode = HostRuntime.runJbox(process, io, sys);
+        result = ProcessOutcome.exited(exitCode);
+      } catch (StoppedBeforeEntry e) {
+        result = ProcessOutcome.cancelled(false);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        result = ProcessOutcome.cancelled(false);
+      } catch (Throwable e) {
+        diagnosticCause = e;
+        if (stop) {
+          result = ProcessOutcome.cancelled(false);
+        } else {
+          result =
+              ProcessOutcome.failed(
+                  entryStarted ? ErrorCode.START_FAILED : ErrorCode.ENTRY_NOT_FOUND,
+                  entryStarted ? "Host JBox execution failed" : "Host JBox initialization failed");
+        }
+      } finally {
+        try {
+          ready.completeExceptionally(
+              new KernelException(ErrorCode.SOURCE_CLOSED, "Execution ended before ready"));
+          if (sys instanceof JvkProcessApi api) api.close();
+          try {
+            io.close();
+          } catch (Exception closeFailure) {
+            if (diagnosticCause == null) diagnosticCause = closeFailure;
+          }
+          if (result == null) result = ProcessOutcome.failed(ErrorCode.START_FAILED, "No outcome");
+          if (stop && result.state() == ProcessState.EXITED && !entryStarted) {
+            result = ProcessOutcome.cancelled(false);
+          }
+          process.confirm(result);
+          executions.remove(process.pid(), this);
+        } finally {
+          contextClosed.complete(null);
+          cleanup.complete(null);
+        }
+      }
+    }
+
     private void run() {
       ProcessOutcome result = null;
       Context created = null;
@@ -512,7 +645,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
         timing.begin(CONTEXT_CONFIG);
         var builder =
             Context.newBuilder("java")
-                .engine(engine)
+                .engine(engine())
                 .allowExperimentalOptions(true)
                 .allowIO(IOAccess.ALL)
                 .allowCreateThread(true)
@@ -595,6 +728,9 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
         timing.begin(ENTRY_READY);
         synchronized (this) {
           if (stop) throw new StoppedBeforeEntry();
+          if (hostMode && sys instanceof JvkProcessApi api) {
+            api.bindProcessIo(io, environment::snapshot);
+          }
           process.running();
           entryStarted = true;
           ready.complete(null);
@@ -766,7 +902,12 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
     }
     for (Execution execution : active) execution.stop();
     for (Execution execution : active) execution.cleanupCompletion().join();
-    engine.close();
+    synchronized (this) {
+      if (engine != null) {
+        engine.close();
+        engine = null;
+      }
+    }
     guestClasspath.close();
   }
 }

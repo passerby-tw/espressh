@@ -4,9 +4,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Objects;
 
-/** One cooperative applet invocation inside this Guest JVM, never a process or signal. */
+/** One cooperative applet invocation inside this JVM/Context, never a process or signal. */
 final class CommandScope implements AutoCloseable {
-  private static volatile CommandScope active;
+  private static final ThreadLocal<CommandScope> ACTIVE = new ThreadLocal<>();
 
   private final long generation;
   private final boolean managed;
@@ -20,28 +20,31 @@ final class CommandScope implements AutoCloseable {
 
   static synchronized void begin(long generation) {
     if (generation <= 0) throw new IllegalArgumentException("Invalid applet generation");
-    if (active != null) throw new IllegalStateException("Applet invocation already active");
-    active = new CommandScope(generation, true);
+    if (ACTIVE.get() != null) throw new IllegalStateException("Applet invocation already active");
+    ACTIVE.set(new CommandScope(generation, true));
   }
 
   static synchronized boolean interrupt(long generation) {
-    CommandScope scope = active;
+    CommandScope scope = ACTIVE.get();
     if (scope == null || scope.generation != generation || scope.finished) return false;
     scope.cancelled = true;
     return true;
   }
 
   static synchronized void end(long generation) {
-    CommandScope scope = active;
+    CommandScope scope = ACTIVE.get();
     if (scope == null || scope.generation != generation) return;
     if (scope.entered && !scope.finished)
       throw new IllegalStateException("Applet invocation has not returned");
-    active = null;
+    ACTIVE.remove();
   }
 
-  static synchronized CommandScope enter() {
-    CommandScope scope = active;
-    if (scope == null) active = scope = new CommandScope(0, false);
+  static CommandScope enter() {
+    CommandScope scope = ACTIVE.get();
+    if (scope == null) {
+      scope = new CommandScope(0, false);
+      ACTIVE.set(scope);
+    }
     if (scope.entered || scope.finished)
       throw new IllegalStateException("Applet invocation already entered");
     scope.entered = true;
@@ -49,33 +52,38 @@ final class CommandScope implements AutoCloseable {
   }
 
   static CommandScope current() {
-    return active;
+    return ACTIVE.get();
   }
 
   static void check() {
-    CommandScope scope = active;
+    CommandScope scope = ACTIVE.get();
     if (scope != null) scope.checkCancelled();
+    else if (Thread.currentThread().isInterrupted()) throw new Interrupted();
+  }
+
+  void cancel() {
+    cancelled = true;
   }
 
   void checkCancelled() {
-    if (cancelled) throw new Interrupted();
+    if (cancelled || Thread.currentThread().isInterrupted()) throw new Interrupted();
   }
 
   boolean isCancelled() {
-    return cancelled;
+    return cancelled || Thread.currentThread().isInterrupted();
   }
 
   int complete(int status) {
-    synchronized (CommandScope.class) {
+    synchronized (this) {
       finished = true;
-      return cancelled ? 130 : status;
+      return isCancelled() ? 130 : status;
     }
   }
 
   /** Preserve byte data and borrowed-stream ownership; interruption is out of band. */
   static InputStream input(InputStream source) {
     Objects.requireNonNull(source);
-    CommandScope scope = active;
+    CommandScope scope = ACTIVE.get();
     if (scope == null) return source;
     return new InputStream() {
       @Override
@@ -110,9 +118,9 @@ final class CommandScope implements AutoCloseable {
 
   @Override
   public void close() {
-    synchronized (CommandScope.class) {
+    synchronized (this) {
       finished = true;
-      if (!managed && active == this) active = null;
+      if (!managed && ACTIVE.get() == this) ACTIVE.remove();
     }
   }
 

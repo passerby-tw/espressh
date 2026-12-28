@@ -37,7 +37,11 @@ public final class HostLauncher {
         try(var resources=new BootResources(prepared.boot().artifact())) {
             if(resources.read("/etc/runtime_dir.json").isPresent())
                 throw new KernelException(ErrorCode.CONFIG_ERROR,"runtime_dir.json discovery schema is not implemented");
-            try(var kernel=new JVK(prepared.hostJavaHome(),bootstrap,new JVK.Frontend(true,new VirtualTerminalService.Size(80,24),System.out,System.err,8192),terminalLimit())) {
+            boolean hostJboxBoot =
+                Boolean.getBoolean("espressh.hostruntime")
+                    && HostRuntime.isBuiltInJboxBoot(prepared.entryClass(), prepared.boot().target())
+                    && prepared.boot().artifact().toRealPath().equals(bootstrap.toRealPath());
+            try(var kernel=new JVK(prepared.hostJavaHome(),bootstrap,new JVK.Frontend(true,new VirtualTerminalService.Size(80,24),System.out,System.err,8192),terminalLimit(),hostJboxBoot)) {
                 try(var console=new HostConsole(kernel.terminals(),() -> {var t=kernel.initialTerminal();return t==null?null:t.terminal();},System.in,diagnostics)) {
                 console.start();
                 var plan=prepared.boot();var argv=new ArrayList<String>();

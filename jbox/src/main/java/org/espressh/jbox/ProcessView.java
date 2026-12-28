@@ -1,6 +1,8 @@
 package org.espressh.jbox;
 
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.espressh.api.JvkSystem;
@@ -10,6 +12,10 @@ final class ProcessView {
   private static final Set<String> TERMINAL_STATES = Set.of("EXITED", "CANCELLED", "FAILED");
 
   static int run(String[] args) {
+    return run(args, JvkSystem.current(), System.in, System.out, System.err);
+  }
+
+  static int run(String[] args, JvkSystem sys, InputStream in, PrintStream out, PrintStream err) {
     boolean top = args[0].equals("top");
     if (args.length > 1
         && !(top
@@ -17,31 +23,31 @@ final class ProcessView {
             && args[1].equals("-b")
             && args[2].equals("-n")
             && args[3].equals("1"))) {
-      System.err.println(
+      err.println(
           args[0] + ": unsupported arguments; usage: " + (top ? "top [-b -n 1]" : "ps"));
       return 2;
     }
     try {
-      var source = new ProcessSnapshot();
-      if (top && args.length == 1) return monitor(source);
+      var source = new ProcessSnapshot(sys, out);
+      if (top && args.length == 1) return monitor(source, in, err);
       source.print(top, false);
       return 0;
     } catch (CommandScope.Interrupted interrupted) {
       throw interrupted;
     } catch (Exception failure) {
       CommandScope.check();
-      System.err.println(args[0] + ": " + message(failure));
+      err.println(args[0] + ": " + message(failure));
       return 1;
     }
   }
 
-  private static int monitor(ProcessSnapshot source) throws Exception {
+  private static int monitor(ProcessSnapshot source, InputStream in, PrintStream err) throws Exception {
     source.print(true, true);
-    var refresher = new Refresher(source, CommandScope.current());
+    var refresher = new Refresher(source, CommandScope.current(), err);
     refresher.start();
     try {
       // Read one byte at a time: the Guest stream does not implement nonblocking/bulk reads.
-      var input = new ShellInput(CommandScope.input(System.in));
+      var input = new ShellInput(CommandScope.input(in));
       var line = new ByteArrayOutputStream();
       for (int value; (value = input.read()) >= 0; ) {
         if (value == '\r' || value == '\n') {
@@ -69,13 +75,15 @@ final class ProcessView {
   private static final class Refresher extends Thread {
     private final ProcessSnapshot source;
     private final CommandScope scope;
+    private final PrintStream err;
     private volatile boolean stopped;
     private volatile Exception failure;
 
-    private Refresher(ProcessSnapshot source, CommandScope scope) {
+    private Refresher(ProcessSnapshot source, CommandScope scope, PrintStream err) {
       super("jbox-top-refresh");
       this.source = source;
       this.scope = scope;
+      this.err = err;
     }
 
     @Override
@@ -94,7 +102,7 @@ final class ProcessView {
       } catch (Exception problem) {
         if (scope == null || !scope.isCancelled()) {
           failure = problem;
-          System.err.println("top: " + message(problem) + "; q + Enter to return");
+          err.println("top: " + message(problem) + "; q + Enter to return");
         }
       }
     }
@@ -107,9 +115,11 @@ final class ProcessView {
 
   private static final class ProcessSnapshot {
     private final JvkSystem sys;
+    private final PrintStream out;
 
-    private ProcessSnapshot() {
-      sys = JvkSystem.current();
+    private ProcessSnapshot(JvkSystem sys, PrintStream out) {
+      this.sys = sys;
+      this.out = out;
     }
 
     private void print(boolean top, boolean monitor) throws Exception {
@@ -146,8 +156,8 @@ final class ProcessView {
       }
       output.append("PID\tPPID\tVT\tSTATE\tRUNTIME\tCOMMAND").append(newline);
       for (String line : lines) output.append(line).append(newline);
-      System.out.print(output);
-      System.out.flush();
+      out.print(output);
+      out.flush();
       CommandScope.check();
     }
   }

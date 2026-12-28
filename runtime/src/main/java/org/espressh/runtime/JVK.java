@@ -56,6 +56,10 @@ public final class JVK implements AutoCloseable {
   }
 
   public JVK(Path hostJavaHome, Path bootstrap, Frontend frontend, int maxTerminals) {
+    this(hostJavaHome, bootstrap, frontend, maxTerminals, false);
+  }
+
+  JVK(Path hostJavaHome, Path bootstrap, Frontend frontend, int maxTerminals, boolean hostJboxBoot) {
     if (maxTerminals <= 0) throw new IllegalArgumentException("Invalid terminal limit");
     this.bootstrap = bootstrap.toAbsolutePath();
     this.bootFrontend = frontend;
@@ -73,7 +77,7 @@ public final class JVK implements AutoCloseable {
                       System.getProperty("java.vendor"),
                       "espresso",
                       Map.of())));
-      created = new EspressoRuntimeProvider(bootstrap, this::track);
+      created = new EspressoRuntimeProvider(bootstrap, this::track, hostJboxBoot);
       provider = created;
       terminals =
           VirtualTerminalService.withInterruptCapture(
@@ -128,14 +132,15 @@ public final class JVK implements AutoCloseable {
     synchronized (processes) {
       var profile = runtimes.forLaunch(request.runtimeId());
       var process = processes.createInit(request);
-      return provider.start(
-          process,
-          profile,
+      var io =
           new ProcessIo(
               InputStream.nullInputStream(),
               OutputStream.nullOutputStream(),
-              OutputStream.nullOutputStream()),
-          bind(process.pid(), -1, false).forInit(this));
+              OutputStream.nullOutputStream());
+      var sys = bind(process.pid(), -1, false).forInit(this);
+      return provider.canRunHost(request)
+          ? provider.startHost(process, profile, io, sys)
+          : provider.start(process, profile, io, sys);
     }
   }
 
@@ -172,12 +177,12 @@ public final class JVK implements AutoCloseable {
         vt = attach.apply(process.pid());
         var attached = vt;
         terminalOwners.put(process.pid(), vt.id());
+        var io = terminals.processIo(vt.id(), process.pid());
+        var sys = bind(process.pid(), vt.id(), true).forShell(this);
         var execution =
-            provider.start(
-                process,
-                profile,
-                terminals.processIo(vt.id(), process.pid()),
-                bind(process.pid(), vt.id(), true).forShell(this));
+            provider.canRunHost(request)
+                ? provider.startHost(process, profile, io, sys)
+                : provider.start(process, profile, io, sys);
         execution
             .cleanupCompletion()
             .whenComplete(
