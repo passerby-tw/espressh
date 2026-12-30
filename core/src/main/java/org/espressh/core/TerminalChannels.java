@@ -18,6 +18,7 @@ final class TerminalChannels implements AutoCloseable {
     private long echoPid;
     private final java.util.concurrent.atomic.AtomicLong echoReset = new java.util.concurrent.atomic.AtomicLong();
     private long echoSeenReset;
+    private boolean skipOptionalLfAfterLineCr;
     TerminalChannels(OutputStream out,OutputStream err,int capacity) {
         this.out=Objects.requireNonNull(out);this.err=Objects.requireNonNull(err);
         inputQueue = new BytePipe(capacity);
@@ -39,7 +40,7 @@ final class TerminalChannels implements AutoCloseable {
         return readers.computeIfAbsent(pid, InputEndpoint::new);
     }
 
-    private final class InputEndpoint extends InputStream {
+    private final class InputEndpoint extends InputStream implements OptionalLfSource {
         private final long pid;
         private boolean released;
         private boolean commandInterrupted;
@@ -47,6 +48,23 @@ final class TerminalChannels implements AutoCloseable {
 
         InputEndpoint(long pid) {
             this.pid = pid;
+        }
+
+        @Override
+        public boolean consumeLfIfReady() throws IOException {
+            synchronized (inputQueue) {
+                checkReadable();
+                if (foregroundPid != pid || shellInterruptPending) return false;
+                if (inputQueue.input().available() > 0) {
+                    skipOptionalLfAfterLineCr = false;
+                    inputQueue.consumeIfNext((byte) '\n');
+                } else if (!eof) {
+                    // Split-write CRLF: CR arrived before LF; drop at most one immediate LF on
+                    // arrival even if foreground has already moved to the spawned command.
+                    skipOptionalLfAfterLineCr = true;
+                }
+                return true;
+            }
         }
 
         private void checkReadable() throws IOException {
@@ -68,13 +86,24 @@ final class TerminalChannels implements AutoCloseable {
                     if (foregroundPid == pid) {
                         if (shellInterruptPending) {
                             shellInterruptPending = false;
+                            skipOptionalLfAfterLineCr = false;
                             bytes[offset] = 3;
                             return 1;
                         }
+                        if (skipOptionalLfAfterLineCr && inputQueue.input().available() > 0) {
+                            skipOptionalLfAfterLineCr = false;
+                            if (inputQueue.consumeIfNext((byte) '\n')
+                                && !eof
+                                && inputQueue.input().available() == 0) {
+                                continue;
+                            }
+                        }
                         // A ready pipe read cannot release the monitor between
                         // checking foreground ownership and consuming bytes.
-                        if (eof || inputQueue.input().available() > 0)
+                        if (eof || inputQueue.input().available() > 0) {
+                            skipOptionalLfAfterLineCr = false;
                             return inputQueue.input().read(bytes, offset, length);
+                        }
                     }
                     try {
                         inputQueue.wait();
@@ -157,6 +186,7 @@ final class TerminalChannels implements AutoCloseable {
     void resetForInterrupt(long pid) throws IOException {
         synchronized (inputQueue) {
             echoReset.incrementAndGet();
+            skipOptionalLfAfterLineCr = false;
             inputQueue.discardPending();
             reader(pid).shellInterruptPending = true;
             inputQueue.notifyAll();

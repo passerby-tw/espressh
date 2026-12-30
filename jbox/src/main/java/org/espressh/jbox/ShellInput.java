@@ -14,6 +14,9 @@ final class ShellInput {
         afterCr = value == '\r';
         return value;
     }
+    void clearAfterCr() {
+        afterCr = false;
+    }
     /** Baseline erase is limited to printable ASCII; never split a UTF-8 sequence. */
     static void append(java.io.ByteArrayOutputStream line, int value) {
         if (value == 8 || value == 127) {

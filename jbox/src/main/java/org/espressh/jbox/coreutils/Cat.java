@@ -1,4 +1,4 @@
-package org.espressh.jbox;
+package org.espressh.jbox.coreutils;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -8,12 +8,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
-final class Cat {
-  static int run(Path cwd, String[] args) {
-    return run(cwd, args, System.in, System.out, System.err);
-  }
+/** Pure Java NIO cat utility. Never accesses JVM global streams or JvkSystem. */
+public final class Cat {
+  private Cat() {}
 
-  static int run(Path cwd, String[] args, InputStream in, PrintStream out, PrintStream err) {
+  public static int run(
+      Path cwd, String[] args, InputStream in, PrintStream out, PrintStream err) {
     List<String> files = new ArrayList<>();
     boolean options = true;
     for (String arg : args) {

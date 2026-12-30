@@ -32,6 +32,203 @@ public final class HostLauncher {
         if(!Files.isRegularFile(home.resolve("release"))||!Files.isRegularFile(home.resolve("lib/modules")))
             throw new KernelException(ErrorCode.START_FAILED,"Host java.home is not a complete supported modular JDK: "+home);
     }
+    private static final Map<String, String> AUDITED_LINE_EDITORS =
+        Map.of("jline", "org.espressh.jline.JlineLineEditorProvider");
+    private static final String LINE_EDITOR_SERVICE =
+        "META-INF/services/" + org.espressh.jbox.LineEditorProvider.class.getName();
+
+    static org.espressh.jbox.LineEditorProvider discoverLineEditorProvider(
+        String selection, Path trustedBootstrap) {
+        return discoverLineEditorProvider(
+            selection, HostLauncher.class.getClassLoader(), trustedBootstrap);
+    }
+
+    static org.espressh.jbox.LineEditorProvider discoverLineEditorProvider(
+        String selection, ClassLoader loader, Path trustedBootstrap) {
+        String mode = selection == null ? "" : selection.trim();
+        if (mode.equalsIgnoreCase("none")
+            || mode.equalsIgnoreCase("shell")
+            || mode.equalsIgnoreCase("basic")) {
+            return null;
+        }
+        if (!mode.isEmpty() && !AUDITED_LINE_EDITORS.containsKey(mode)) {
+            throw new KernelException(
+                ErrorCode.CONFIG_ERROR, "Unsupported line editor provider: " + mode);
+        }
+        if (loader == null || trustedBootstrap == null) {
+            if (!mode.isEmpty()) {
+                throw new KernelException(
+                    ErrorCode.CONFIG_ERROR, "Requested line editor provider is unavailable: " + mode);
+            }
+            return null;
+        }
+        Path bootReal;
+        try {
+            bootReal = trustedBootstrap.toRealPath();
+        } catch (IOException invalidBoot) {
+            throw new KernelException(
+                ErrorCode.CONFIG_ERROR, "Cannot resolve trusted bootstrap path: " + trustedBootstrap, invalidBoot);
+        }
+        Enumeration<java.net.URL> resources;
+        try {
+            resources = loader.getResources(LINE_EDITOR_SERVICE);
+        } catch (IOException failure) {
+            throw new KernelException(
+                ErrorCode.START_FAILED, "Failed to inspect line editor service descriptors", failure);
+        }
+        while (resources.hasMoreElements()) {
+            java.net.URL url = resources.nextElement();
+            Path container = resolveServiceContainer(url);
+            if (container == null || !isTrustedLineEditorContainer(container, bootReal)) {
+                continue;
+            }
+            List<String> declared;
+            try (var stream = url.openStream();
+                var reader =
+                    new BufferedReader(
+                        new InputStreamReader(stream, java.nio.charset.StandardCharsets.UTF_8))) {
+                declared = reader.lines().toList();
+            } catch (IOException failure) {
+                continue;
+            }
+            for (String rawLine : declared) {
+                int hash = rawLine.indexOf('#');
+                String className = (hash >= 0 ? rawLine.substring(0, hash) : rawLine).trim();
+                if (className.isEmpty()) continue;
+                String matchedId = null;
+                for (var entry : AUDITED_LINE_EDITORS.entrySet()) {
+                    if (entry.getValue().equals(className)) {
+                        matchedId = entry.getKey();
+                        break;
+                    }
+                }
+                if (matchedId == null) continue;
+                if (!mode.isEmpty() && !mode.equals(matchedId)) continue;
+                org.espressh.jbox.LineEditorProvider verified =
+                    loadVerifiedProvider(className, matchedId, loader, container);
+                if (verified != null) return verified;
+            }
+        }
+        if (!mode.isEmpty()) {
+            throw new KernelException(
+                ErrorCode.CONFIG_ERROR, "Requested line editor provider is unavailable: " + mode);
+        }
+        return null;
+    }
+
+    private static org.espressh.jbox.LineEditorProvider loadVerifiedProvider(
+        String auditedClassName, String expectedId, ClassLoader loader, Path expectedContainer) {
+        try {
+            // Do NOT run static initializers until class identity and CodeSource provenance match.
+            Class<?> candidate = Class.forName(auditedClassName, false, loader);
+            if (!org.espressh.jbox.LineEditorProvider.class.isAssignableFrom(candidate)) {
+                return null;
+            }
+            var domain = candidate.getProtectionDomain();
+            var codeSource = domain == null ? null : domain.getCodeSource();
+            var location = codeSource == null ? null : codeSource.getLocation();
+            if (location == null) return null;
+            Path actualContainer = Path.of(location.toURI()).toRealPath();
+            if (!actualContainer.equals(expectedContainer)) {
+                return null;
+            }
+            org.espressh.jbox.LineEditorProvider instance =
+                candidate
+                    .asSubclass(org.espressh.jbox.LineEditorProvider.class)
+                    .getDeclaredConstructor()
+                    .newInstance();
+            return expectedId.equals(instance.id()) ? instance : null;
+        } catch (ReflectiveOperationException
+            | java.net.URISyntaxException
+            | IOException
+            | SecurityException rejected) {
+            return null;
+        }
+    }
+
+    private static Path resolveServiceContainer(java.net.URL serviceUrl) {
+        try {
+            String protocol = serviceUrl.getProtocol();
+            if ("jar".equals(protocol)) {
+                String spec = serviceUrl.getFile();
+                int bang = spec.indexOf("!/");
+                if (bang <= 0) return null;
+                java.net.URL jarUrl = new java.net.URI(spec.substring(0, bang)).toURL();
+                if (!"file".equals(jarUrl.getProtocol())) return null;
+                return Path.of(jarUrl.toURI()).toRealPath();
+            }
+            if ("file".equals(protocol)) {
+                Path file = Path.of(serviceUrl.toURI()).toRealPath();
+                String suffix = LINE_EDITOR_SERVICE.replace('/', File.separatorChar);
+                String full = file.toString();
+                if (!full.endsWith(File.separator + suffix)) return null;
+                Path root = Path.of(full.substring(0, full.length() - suffix.length() - 1));
+                return root.toRealPath();
+            }
+            return null;
+        } catch (Exception invalid) {
+            return null;
+        }
+    }
+
+    private static boolean isTrustedLineEditorContainer(Path container, Path trustedBootstrap) {
+        try {
+            if (Files.isRegularFile(trustedBootstrap)) {
+                Path parent = trustedBootstrap.getParent();
+                if (parent == null) return false;
+                Path libDir = parent.resolve("lib");
+                if (!Files.isDirectory(libDir)) return false;
+                Path realLib = libDir.toRealPath();
+                String fileName = container.getFileName() == null ? "" : container.getFileName().toString();
+                return Files.isRegularFile(container)
+                    && realLib.equals(container.getParent())
+                    && fileName.startsWith("jvk-mod-jline-")
+                    && fileName.endsWith(".jar");
+            }
+            if (Files.isDirectory(trustedBootstrap)) {
+                // Reactor test layout: <repo>/runtime/target/classes -> sibling <repo>/jvk-mod-jline/target/classes
+                // or <repo>/runtime/target/lib/jvk-mod-jline-*.jar.
+                Path targetDir = trustedBootstrap.getParent();
+                if (targetDir != null) {
+                    Path libDir = targetDir.resolve("lib");
+                    if (Files.isDirectory(libDir)) {
+                        String fileName =
+                            container.getFileName() == null ? "" : container.getFileName().toString();
+                        if (Files.isRegularFile(container)
+                            && libDir.toRealPath().equals(container.getParent())
+                            && fileName.startsWith("jvk-mod-jline-")
+                            && fileName.endsWith(".jar")) {
+                            return true;
+                        }
+                    }
+                    Path runtimeModule = targetDir.getParent();
+                    Path repoRoot = runtimeModule == null ? null : runtimeModule.getParent();
+                    if (repoRoot != null) {
+                        Path siblingTarget = repoRoot.resolve("jvk-mod-jline/target");
+                        Path siblingClasses = siblingTarget.resolve("classes");
+                        if (Files.isDirectory(siblingClasses)
+                            && siblingClasses.toRealPath().equals(container)) {
+                            return true;
+                        }
+                        if (Files.isDirectory(siblingTarget)) {
+                            String fileName =
+                                container.getFileName() == null ? "" : container.getFileName().toString();
+                            if (Files.isRegularFile(container)
+                                && siblingTarget.toRealPath().equals(container.getParent())
+                                && fileName.startsWith("jvk-mod-jline-")
+                                && fileName.endsWith(".jar")) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        } catch (IOException failure) {
+            return false;
+        }
+    }
+
     /** Embedding entry with explicit trusted-bootstrap location. No public Guest syscall is added. */
     public static int run(Prepared prepared,Path bootstrap,PrintStream diagnostics) throws Exception {
         try(var resources=new BootResources(prepared.boot().artifact())) {
@@ -41,7 +238,9 @@ public final class HostLauncher {
                 Boolean.getBoolean("espressh.hostruntime")
                     && HostRuntime.isBuiltInJboxBoot(prepared.entryClass(), prepared.boot().target())
                     && prepared.boot().artifact().toRealPath().equals(bootstrap.toRealPath());
-            try(var kernel=new JVK(prepared.hostJavaHome(),bootstrap,new JVK.Frontend(true,new VirtualTerminalService.Size(80,24),System.out,System.err,8192),terminalLimit(),hostJboxBoot)) {
+            org.espressh.jbox.LineEditorProvider lineEditor =
+                hostJboxBoot ? discoverLineEditorProvider(System.getProperty("espressh.lineeditor"), bootstrap) : null;
+            try(var kernel=new JVK(prepared.hostJavaHome(),bootstrap,new JVK.Frontend(true,new VirtualTerminalService.Size(80,24),System.out,System.err,8192),terminalLimit(),hostJboxBoot,lineEditor)) {
                 try(var console=new HostConsole(kernel.terminals(),() -> {var t=kernel.initialTerminal();return t==null?null:t.terminal();},System.in,diagnostics)) {
                 console.start();
                 var plan=prepared.boot();var argv=new ArrayList<String>();

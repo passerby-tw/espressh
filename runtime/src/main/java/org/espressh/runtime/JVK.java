@@ -60,6 +60,25 @@ public final class JVK implements AutoCloseable {
   }
 
   JVK(Path hostJavaHome, Path bootstrap, Frontend frontend, int maxTerminals, boolean hostJboxBoot) {
+    this(
+        hostJavaHome,
+        bootstrap,
+        frontend,
+        maxTerminals,
+        hostJboxBoot,
+        hostJboxBoot
+            ? HostLauncher.discoverLineEditorProvider(
+                System.getProperty("espressh.lineeditor"), bootstrap)
+            : null);
+  }
+
+  JVK(
+      Path hostJavaHome,
+      Path bootstrap,
+      Frontend frontend,
+      int maxTerminals,
+      boolean hostJboxBoot,
+      org.espressh.jbox.LineEditorProvider lineEditorProvider) {
     if (maxTerminals <= 0) throw new IllegalArgumentException("Invalid terminal limit");
     this.bootstrap = bootstrap.toAbsolutePath();
     this.bootFrontend = frontend;
@@ -77,7 +96,7 @@ public final class JVK implements AutoCloseable {
                       System.getProperty("java.vendor"),
                       "espresso",
                       Map.of())));
-      created = new EspressoRuntimeProvider(bootstrap, this::track, hostJboxBoot);
+      created = new EspressoRuntimeProvider(bootstrap, this::track, hostJboxBoot, lineEditorProvider);
       provider = created;
       terminals =
           VirtualTerminalService.withInterruptCapture(
@@ -423,7 +442,18 @@ public final class JVK implements AutoCloseable {
 
   void frontendLost(long frontend) {
     try {
-      for (long pid : terminals.lost(frontend)) controls.execute(() -> stop(pid));
+      List<Long> pids = terminals.lost(frontend);
+      for (long pid : pids) {
+        var execution = executions.get(pid);
+        if (execution != null) execution.markStopRequested();
+      }
+      for (long pid : pids) {
+        try {
+          controls.execute(() -> stop(pid));
+        } catch (RejectedExecutionException shutdownWonRace) {
+          /* Last-frontend loss already completed orderly shutdown and closed controls. */
+        }
+      }
     } catch (KernelException gone) {
       if (gone.code() != ErrorCode.ACCESS_DENIED && gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
     }
@@ -511,18 +541,19 @@ public final class JVK implements AutoCloseable {
       }
       return () -> controls.execute(() -> stop(pid));
     } else {
-      return () -> controls.execute(
-          () -> {
-            Long terminal = terminalOwners.get(pid);
-            if (terminal == null) {
-              return;
-            }
-            try {
-              terminals.resetInput(terminal, pid);
-            } catch (java.io.IOException | KernelException gone) {
-              /* terminal closed during dispatch */
-            }
-          });
+      // Shell input reset only touches VTS TerminalChannels; running it synchronously in
+      // VTS.interrupt (outside VTS monitor) preserves strict ordering before subsequent bytes.
+      return () -> {
+        Long terminal = terminalOwners.get(pid);
+        if (terminal == null) {
+          return;
+        }
+        try {
+          terminals.resetInput(terminal, pid);
+        } catch (java.io.IOException | KernelException gone) {
+          /* terminal closed during dispatch */
+        }
+      };
     }
   }
 

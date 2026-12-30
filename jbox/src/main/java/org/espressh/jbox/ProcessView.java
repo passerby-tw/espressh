@@ -6,14 +6,13 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.espressh.api.JvkSystem;
+import org.espressh.jbox.coreutils.CommandScope;
 
 /** Managed process values only. Never touches Guest/Host ProcessHandle. */
 final class ProcessView {
   private static final Set<String> TERMINAL_STATES = Set.of("EXITED", "CANCELLED", "FAILED");
 
-  static int run(String[] args) {
-    return run(args, JvkSystem.current(), System.in, System.out, System.err);
-  }
+  private ProcessView() {}
 
   static int run(String[] args, JvkSystem sys, InputStream in, PrintStream out, PrintStream err) {
     boolean top = args[0].equals("top");

@@ -14,7 +14,21 @@ import java.util.Objects;
 public record ProcessIo(InputStream in, OutputStream out, OutputStream err) implements AutoCloseable {
     public ProcessIo { Objects.requireNonNull(in); Objects.requireNonNull(out); Objects.requireNonNull(err); }
     public static ProcessIo borrowed(InputStream in, OutputStream out, OutputStream err) {
-        return new ProcessIo(new FilterInputStream(in) { @Override public void close() {} }, shield(out), shield(err));
+        return new ProcessIo(new NonClosingBorrowedInput(in), shield(out), shield(err));
+    }
+    private static final class NonClosingBorrowedInput extends FilterInputStream implements OptionalLfSource {
+        NonClosingBorrowedInput(InputStream in) {
+            super(in);
+        }
+        @Override
+        public boolean consumeLfIfReady() throws IOException {
+            if (in instanceof OptionalLfSource source) {
+                return source.consumeLfIfReady();
+            }
+            return false;
+        }
+        @Override
+        public void close() {}
     }
     private static OutputStream shield(OutputStream out) {
         OutputStream pipeWriter = BytePipe.borrowWriter(out);

@@ -7,27 +7,24 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import org.espressh.api.JvkSystem;
 import org.espressh.core.LaunchRequest;
+import org.espressh.core.OptionalLfSource;
 import org.espressh.core.ProcessIo;
 import org.espressh.core.ProcessRecord;
-import org.espressh.jbox.JBox;
 import org.espressh.jbox.JBoxContext;
-import org.jline.reader.EndOfFileException;
-import org.jline.reader.LineReader;
-import org.jline.reader.LineReaderBuilder;
-import org.jline.reader.UserInterruptException;
-import org.jline.reader.impl.history.DefaultHistory;
-import org.jline.terminal.Terminal;
-import org.jline.terminal.TerminalBuilder;
+import org.espressh.jbox.JBoxHost;
+import org.espressh.jbox.LineEditor;
+import org.espressh.jbox.LineEditorProvider;
 
 /**
- * Trusted Host-side execution path for built-in JBox targets only. Never loads external JARs,
- * arbitrary classes, or reflective launchers. Enabled exclusively at boot time via {@link
- * HostLauncher}.
+ * Trusted Ring 0 Host-side execution path for built-in JBox targets only. Never loads external
+ * JARs, arbitrary classes, or reflective launchers, and never references Guest-only entry points.
+ * Enabled exclusively at boot time via {@link HostLauncher}.
  */
 final class HostRuntime {
   static final String JBOX_CLASS = "org.espressh.jbox.JBox";
@@ -62,7 +59,13 @@ final class HostRuntime {
     return out.toArray(String[]::new);
   }
 
-  static int runJbox(ProcessRecord process, ProcessIo io, Object sys) throws Exception {
+  static int runJbox(
+      ProcessRecord process,
+      ProcessIo io,
+      Object sys,
+      Path distribution,
+      LineEditorProvider lineEditorProvider)
+      throws Exception {
     if (!(sys instanceof JvkProcessApi api)) {
       throw new IllegalStateException("HostRuntime requires JvkProcessApi");
     }
@@ -71,53 +74,41 @@ final class HostRuntime {
       return HostPosix.run(hostArgs[0], hostArgs, process, io);
     }
     JvkSystem hostSys = api.toHostSystem();
-    PrintStream out = new PrintStream(io.out(), false, StandardCharsets.UTF_8);
-    PrintStream err = new PrintStream(io.err(), false, StandardCharsets.UTF_8);
-    Terminal jlineTerminal = null;
-    JBoxContext.LineInput lineInput = null;
-    if (hostArgs.length > 0 && "esh".equals(hostArgs[0])) {
-      jlineTerminal =
-          TerminalBuilder.builder()
-              .system(false)
-              .streams(new NonClosingInputStream(io.in()), new NonClosingOutputStream(io.out()))
-              .encoding(StandardCharsets.UTF_8)
-              .dumb(true)
-              .build();
-      LineReader reader =
-          LineReaderBuilder.builder()
-              .terminal(jlineTerminal)
-              .history(new DefaultHistory())
-              .build();
-      reader.option(LineReader.Option.DISABLE_EVENT_EXPANSION, true);
-      lineInput =
-          prompt -> {
-            try {
-              return reader.readLine(prompt);
-            } catch (UserInterruptException interrupted) {
-              return "\u0003";
-            } catch (EndOfFileException eof) {
-              return null;
-            }
-          };
-    }
-    JBoxContext ctx =
-        new JBoxContext(
-            hostSys,
-            process.request().cwd(),
-            process.request().environment(),
-            process.request().classpath(),
-            process.request().runtimeId(),
-            io.in(),
-            out,
-            err,
-            true,
-            lineInput);
+    InputStream safeIn = new NonClosingInputStream(io.in());
+    NonClosingOutputStream safeOutStream = new NonClosingOutputStream(io.out());
+    NonClosingOutputStream safeErrStream = new NonClosingOutputStream(io.err());
+    PrintStream out = new PrintStream(safeOutStream, false, StandardCharsets.UTF_8);
+    PrintStream err = new PrintStream(safeErrStream, false, StandardCharsets.UTF_8);
+    LineEditor.OptionalLfConsumer optionalLf =
+        io.in() instanceof OptionalLfSource source
+            ? source::consumeLfIfReady
+            : LineEditor.OptionalLfConsumer.forStream(io.in());
+    LineEditor editor = null;
     try {
-      return JBox.runHost(hostArgs, ctx);
+      if (hostArgs.length > 0 && "esh".equals(hostArgs[0])) {
+        editor =
+            lineEditorProvider != null
+                ? lineEditorProvider.create(safeIn, safeOutStream, optionalLf)
+                : new org.espressh.jbox.ShellLineEditor(safeIn, safeOutStream, optionalLf);
+      }
+      JBoxContext ctx =
+          new JBoxContext(
+              hostSys,
+              process.request().cwd(),
+              process.request().environment(),
+              process.request().classpath(),
+              distribution,
+              process.request().runtimeId(),
+              safeIn,
+              out,
+              err,
+              true,
+              editor);
+      return JBoxHost.run(hostArgs, ctx);
     } finally {
-      if (jlineTerminal != null) {
+      if (editor != null) {
         try {
-          jlineTerminal.close();
+          editor.close();
         } catch (IOException ignored) {
           // Underlying borrowed streams are owned by JVK.
         }

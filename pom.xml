@@ -10,6 +10,7 @@
     <module>core</module>
     <module>guest-bootstrap</module>
     <module>jbox</module>
+    <module>jvk-mod-jline</module>
     <module>runtime</module>
   </modules>
   <properties>
@@ -17,10 +18,16 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <graalvm.version>25.5.5.0.3</graalvm.version>
     <jline.version>3.30.17</jline.version>
+    <junit.version>5.13.4</junit.version>
   </properties>
   <build>
     <pluginManagement>
       <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-surefire-plugin</artifactId>
+          <version>3.5.3</version>
+        </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-compiler-plugin</artifactId>

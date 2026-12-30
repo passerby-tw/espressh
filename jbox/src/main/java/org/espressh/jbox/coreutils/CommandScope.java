@@ -1,89 +1,92 @@
-package org.espressh.jbox;
+package org.espressh.jbox.coreutils;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Objects;
 
-/** One cooperative applet invocation inside this JVM/Context, never a process or signal. */
-final class CommandScope implements AutoCloseable {
-  // Host JVPs run concurrently on separate threads and bind via ThreadLocal.
-  // Guest worker Contexts run one applet at a time and receive interruptApplet() from a Host
-  // control thread, so managed begin/interrupt/end also publish activeGuest.
+/**
+ * Cooperative per-thread cancellation scope for Ring 0 and Ring 3 applet invocations. Holds no
+ * mutable cross-process static state; thread-local bindings are always removed on close.
+ */
+public final class CommandScope implements AutoCloseable {
   private static final ThreadLocal<CommandScope> ACTIVE = new ThreadLocal<>();
-  private static volatile CommandScope activeGuest;
 
   private final long generation;
   private final boolean managed;
   private volatile boolean cancelled;
-  private boolean entered, finished;
+  private boolean entered;
+  private boolean finished;
 
   private CommandScope(long generation, boolean managed) {
     this.generation = generation;
     this.managed = managed;
   }
 
-  static synchronized void begin(long generation) {
+  public static CommandScope beginManaged(long generation) {
     if (generation <= 0) throw new IllegalArgumentException("Invalid applet generation");
-    if (activeGuest != null) throw new IllegalStateException("Applet invocation already active");
+    if (ACTIVE.get() != null) throw new IllegalStateException("Applet invocation already active");
     CommandScope scope = new CommandScope(generation, true);
-    activeGuest = scope;
     ACTIVE.set(scope);
+    return scope;
   }
 
-  static synchronized boolean interrupt(long generation) {
-    CommandScope scope = activeGuest;
-    if (scope == null || scope.generation != generation || scope.finished) return false;
-    scope.cancelled = true;
+  public synchronized boolean interruptManaged(long expectedGeneration) {
+    if (generation != expectedGeneration || finished) return false;
+    cancelled = true;
     return true;
   }
 
-  static synchronized void end(long generation) {
-    CommandScope scope = activeGuest;
-    if (scope == null || scope.generation != generation) return;
-    if (scope.entered && !scope.finished)
+  public synchronized void endManaged(long expectedGeneration) {
+    if (generation != expectedGeneration) return;
+    if (entered && !finished) {
+      if (ACTIVE.get() == this) ACTIVE.remove();
       throw new IllegalStateException("Applet invocation has not returned");
-    activeGuest = null;
-    ACTIVE.remove();
+    }
+    if (ACTIVE.get() == this) ACTIVE.remove();
   }
 
-  static CommandScope enter() {
-    CommandScope scope = activeGuest;
-    if (scope == null) scope = ACTIVE.get();
+  public static CommandScope enter() {
+    CommandScope scope = ACTIVE.get();
     if (scope == null) {
       scope = new CommandScope(0, false);
       ACTIVE.set(scope);
     }
-    if (scope.entered || scope.finished)
-      throw new IllegalStateException("Applet invocation already entered");
-    scope.entered = true;
+    synchronized (scope) {
+      if (scope.entered || scope.finished) {
+        throw new IllegalStateException("Applet invocation already entered");
+      }
+      scope.entered = true;
+    }
     return scope;
   }
 
-  static CommandScope current() {
-    CommandScope scope = ACTIVE.get();
-    return scope != null ? scope : activeGuest;
+  public static CommandScope current() {
+    return ACTIVE.get();
   }
 
-  static void check() {
+  public static boolean hasThreadLocalBinding() {
+    return ACTIVE.get() != null;
+  }
+
+  public static void check() {
     CommandScope scope = ACTIVE.get();
-    if (scope == null) scope = activeGuest;
     if (scope != null) scope.checkCancelled();
     else if (Thread.currentThread().isInterrupted()) throw new Interrupted();
   }
 
-  void cancel() {
+  public void cancel() {
     cancelled = true;
   }
 
-  void checkCancelled() {
+  public void checkCancelled() {
     if (cancelled || Thread.currentThread().isInterrupted()) throw new Interrupted();
   }
 
-  boolean isCancelled() {
+  public boolean isCancelled() {
     return cancelled || Thread.currentThread().isInterrupted();
   }
 
-  int complete(int status) {
+  public int complete(int status) {
     synchronized (this) {
       finished = true;
       return isCancelled() ? 130 : status;
@@ -91,12 +94,10 @@ final class CommandScope implements AutoCloseable {
   }
 
   /** Preserve byte data and borrowed-stream ownership; interruption is out of band. */
-  static InputStream input(InputStream source) {
+  public static InputStream input(InputStream source) {
     Objects.requireNonNull(source);
-    CommandScope scope = ACTIVE.get();
-    if (scope == null) scope = activeGuest;
-    if (scope == null) return source;
-    final CommandScope bound = scope;
+    CommandScope bound = ACTIVE.get();
+    if (bound == null) return source;
     return new InputStream() {
       @Override
       public int read() throws IOException {
@@ -119,7 +120,6 @@ final class CommandScope implements AutoCloseable {
           bound.checkCancelled();
           return count;
         } catch (IOException failure) {
-          // EspressoLibs can translate the Host read abort into plain Guest IOException.
           bound.checkCancelled();
           throw failure;
         }
@@ -132,15 +132,14 @@ final class CommandScope implements AutoCloseable {
   public void close() {
     synchronized (this) {
       finished = true;
-      if (!managed) {
-        if (ACTIVE.get() == this) ACTIVE.remove();
-        if (activeGuest == this) activeGuest = null;
+      if (!managed && ACTIVE.get() == this) {
+        ACTIVE.remove();
       }
     }
   }
 
-  static final class Interrupted extends RuntimeException {
-    private Interrupted() {
+  public static final class Interrupted extends RuntimeException {
+    public Interrupted() {
       super(null, null, false, false);
     }
   }

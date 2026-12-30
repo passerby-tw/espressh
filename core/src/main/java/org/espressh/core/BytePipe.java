@@ -88,6 +88,14 @@ public final class BytePipe implements AutoCloseable {
         writable();commandInterrupted=true;notifyAll();
     }
     synchronized void clearCommandInterrupt() { commandInterrupted=false; }
+    synchronized boolean consumeIfNext(byte expected) throws IOException {
+        readable();
+        if (size == 0 || bytes[head] != expected) return false;
+        head = (head + 1) % bytes.length;
+        size--;
+        notifyAll();
+        return true;
+    }
     public InputStream input() { return input; }
     public OutputStream output() { return output; }
     @Override public synchronized void close() { cancelled=true; size=0; notifyAll(); }

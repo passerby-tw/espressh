@@ -115,6 +115,7 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
 
   private final GuestClasspath guestClasspath;
   private final java.util.function.Consumer<Execution> onStarted;
+  private final org.espressh.jbox.LineEditorProvider lineEditorProvider;
 
   public EspressoRuntimeProvider(Path bootstrapClasspath) {
     this(bootstrapClasspath, execution -> {});
@@ -122,16 +123,25 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
 
   EspressoRuntimeProvider(
       Path bootstrapClasspath, java.util.function.Consumer<Execution> onStarted) {
-    this(bootstrapClasspath, onStarted, false);
+    this(bootstrapClasspath, onStarted, false, null);
   }
 
   EspressoRuntimeProvider(
       Path bootstrapClasspath,
       java.util.function.Consumer<Execution> onStarted,
       boolean hostJboxBoot) {
+    this(bootstrapClasspath, onStarted, hostJboxBoot, null);
+  }
+
+  EspressoRuntimeProvider(
+      Path bootstrapClasspath,
+      java.util.function.Consumer<Execution> onStarted,
+      boolean hostJboxBoot,
+      org.espressh.jbox.LineEditorProvider lineEditorProvider) {
     this.onStarted = Objects.requireNonNull(onStarted);
     this.bootstrapClasspath = Objects.requireNonNull(bootstrapClasspath).toAbsolutePath();
     this.hostJboxBoot = hostJboxBoot;
+    this.lineEditorProvider = lineEditorProvider;
     this.guestClasspath = GuestClasspath.open(bootstrapClasspath);
     if (!hostJboxBoot) {
       try {
@@ -484,6 +494,15 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
       return cleanup.copy();
     }
 
+    void markStopRequested() {
+      synchronized (this) {
+        if (cleanup.isDone()) return;
+        process.requestStop();
+        stop = true;
+        accepting = false;
+      }
+    }
+
     /**
      * Runs on a Host control worker, never a UI event thread. May block in runtime cancellation.
      */
@@ -591,7 +610,8 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
           entryStarted = true;
           ready.complete(null);
         }
-        int exitCode = HostRuntime.runJbox(process, io, sys);
+        int exitCode =
+            HostRuntime.runJbox(process, io, sys, bootstrapClasspath, lineEditorProvider);
         result = ProcessOutcome.exited(exitCode);
       } catch (StoppedBeforeEntry e) {
         result = ProcessOutcome.cancelled(false);
@@ -623,7 +643,13 @@ public final class EspressoRuntimeProvider implements AutoCloseable {
             if (diagnosticCause == null) diagnosticCause = closeFailure;
           }
           if (result == null) result = ProcessOutcome.failed(ErrorCode.START_FAILED, "No outcome");
-          if (stop && result.state() == ProcessState.EXITED && !entryStarted) {
+          if (stop
+              && ((result.state() == ProcessState.EXITED && !entryStarted)
+                  || (result.state() == ProcessState.EXITED && result.exitCode() == 130)
+                  || (result.state() == ProcessState.FAILED
+                      && (diagnosticCause instanceof java.io.IOException
+                          || (diagnosticCause instanceof KernelException ke
+                              && ke.code() == ErrorCode.SOURCE_CLOSED))))) {
             result = ProcessOutcome.cancelled(false);
           }
           process.confirm(result);

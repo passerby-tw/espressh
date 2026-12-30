@@ -8,9 +8,9 @@ import java.util.List;
 import java.util.Set;
 
 /** Parses the existing Java classpath value without regex or stream initialization. */
-final class CommandClasspath {
+public final class CommandClasspath {
     private CommandClasspath() {}
-    static List<Path> parse(String value,boolean distinct) {
+    public static List<Path> parse(String value,boolean distinct) {
         // String.split(regex) retains the empty input when no separator matched.
         if(value.isEmpty())return List.of(Path.of("").toAbsolutePath());
         char separator=File.pathSeparatorChar;

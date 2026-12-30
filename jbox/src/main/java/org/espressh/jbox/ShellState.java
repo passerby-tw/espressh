@@ -14,15 +14,23 @@ final class ShellState {
     private final java.util.Set<String> exported=new java.util.LinkedHashSet<>();
     private final Map<String,List<String>> aliases=new LinkedHashMap<>();
     private final List<Path> classpath;
+    private final Path distribution;
     private String runtimeId;
     public ShellState(Path cwd,Path home,Map<String,String> environment,List<Path> classpath,String runtimeId) {
+        this(cwd,home,environment,classpath,null,runtimeId);
+    }
+    public ShellState(Path cwd,Path home,Map<String,String> environment,List<Path> classpath,Path distribution,String runtimeId) {
         this.cwd=cwd.toAbsolutePath().normalize();this.home=home.toAbsolutePath().normalize();
-        this.variables=new LinkedHashMap<>(environment);this.exported.addAll(environment.keySet());this.classpath=List.copyOf(classpath);this.runtimeId=runtimeId;
+        this.variables=new LinkedHashMap<>(environment);this.exported.addAll(environment.keySet());
+        this.classpath=List.copyOf(classpath);
+        this.distribution=distribution==null?null:distribution.toAbsolutePath().normalize();
+        this.runtimeId=runtimeId;
     }
     public Path cwd(){return cwd;}
     public Path home(){return home;}
     public String runtimeId(){return runtimeId;}
     public List<Path> classpath(){return classpath;}
+    public Path distribution(){return distribution;}
     public Map<String,String> environment(){
         var env=new LinkedHashMap<String,String>();
         for(String key:exported)if(variables.containsKey(key))env.put(key,variables.get(key));

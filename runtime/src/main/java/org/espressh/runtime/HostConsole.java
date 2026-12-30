@@ -61,22 +61,25 @@ public final class HostConsole implements AutoCloseable {
     }
   }
 
+  private void deliverInterrupt(VirtualTerminalService.Terminal t) {
+    if (closed || t == null) return;
+    try {
+      vts.interrupt(t.frontendId());
+    } catch (KernelException gone) {
+      if (!closed
+          && gone.code() != ErrorCode.ACCESS_DENIED
+          && gone.code() != ErrorCode.RESOURCE_CLOSED)
+        diagnostics.println("CONSOLE_INTERRUPT_FAILED: " + gone);
+    }
+  }
+
   private void enqueueInterrupt() {
     if (closed) return;
     try {
       events.execute(
           () -> {
             if (closed) return;
-            var t = terminal.get();
-            if (t == null) return;
-            try {
-              vts.interrupt(t.frontendId());
-            } catch (KernelException gone) {
-              if (!closed
-                  && gone.code() != ErrorCode.ACCESS_DENIED
-                  && gone.code() != ErrorCode.RESOURCE_CLOSED)
-                diagnostics.println("CONSOLE_INTERRUPT_FAILED: " + gone);
-            }
+            deliverInterrupt(terminal.get());
           });
     } catch (RejectedExecutionException stopped) {
       /* close won the race */
@@ -88,6 +91,7 @@ public final class HostConsole implements AutoCloseable {
     try {
       while (!closed && (t = terminal.get()) == null) Thread.sleep(10);
       if (closed) return;
+      byte[] ready = new byte[256];
       while (!closed) {
         int value = input.read();
         if (closed) return;
@@ -100,9 +104,32 @@ public final class HostConsole implements AutoCloseable {
           }
           return;
         }
-        // A byte-producing frontend uses the same control route as SIGINT.
-        if (value == 3) enqueueInterrupt();
-        else vts.input(t.frontendId(), new byte[] {(byte) value});
+        // In-stream 0x03 must synchronously reset pending shell input before any following bytes
+        // in the stream are queued to VTS.
+        if (value == 3) {
+          deliverInterrupt(t);
+          continue;
+        }
+        ready[0] = (byte) value;
+        int count = 1;
+        int avail = input.available();
+        if (avail > 0) {
+          int extra = input.read(ready, 1, Math.min(avail, ready.length - 1));
+          if (extra > 0) count += extra;
+        }
+        int start = 0;
+        for (int i = 0; i < count; i++) {
+          if (ready[i] == 3) {
+            if (i > start) {
+              vts.input(t.frontendId(), java.util.Arrays.copyOfRange(ready, start, i));
+            }
+            deliverInterrupt(t);
+            start = i + 1;
+          }
+        }
+        if (start < count) {
+          vts.input(t.frontendId(), java.util.Arrays.copyOfRange(ready, start, count));
+        }
       }
     } catch (InterruptedException stopped) {
       Thread.currentThread().interrupt();

@@ -17,11 +17,11 @@ The `espressh-leyden` branch supports optional Leyden AOT caching for Host start
 ## How it works
 
 - **JVK** manages processes, virtual terminals, and resource lifecycles.
-- **JVP** is a managed logical process with its own Espresso Context. Its PID identifies a process within Espressh.
+- **JVP** is a managed logical process identified by a PID within Espressh. Guest-backed JVPs run inside their own Espresso Context; when boot-time `HostRuntime` is enabled, built-in JBox targets run as Host-backed JVPs without a Polyglot Context.
 - **VTS** provides virtual terminals and manages frontend connections and foreground input.
-- **JBox** supplies `init`, `esh`, and commands such as `ls`, `cat`, `ps`, and `top`.
+- **JBox** supplies `init`, `esh`, and built-in command utilities (`org.espressh.jbox.coreutils` and process views).
 
-Java applications run in separate JVPs. Some short JBox commands run sequentially in a persistent worker JVP owned by the shell, reducing Context startup overhead.
+Java applications run in separate Espresso Guest JVPs. In the default Guest mode, short JBox commands run sequentially in a persistent worker JVP owned by the shell to reduce Context startup overhead; in boot-time `HostRuntime` mode, built-in JBox targets run directly as managed Host-backed JVPs while Espresso initialization is deferred until a Java application, JDK tool, or explicit `runat` Guest command is executed.
 
 ## Requirements
 
@@ -51,13 +51,13 @@ From the repository root:
 mvn clean package
 ```
 
-The first build needs network access to download Maven dependencies. Maven writes the executable to `runtime/target/espressh.jar`.
+The first build needs network access to download Maven dependencies. Maven writes the main executable JAR to `runtime/target/espressh.jar` and copies unmodified third-party and optional module JARs into the adjacent `runtime/target/lib/` directory.
 
-This single JAR includes Espressh, JBox, and runtime dependencies. No separate boot JAR or dependency directory is required. **A JDK must still be installed.**
+`espressh.jar` packages only Espressh's core modules (`jvk-api`, `core`, `guest-bootstrap`, `jbox`, and `runtime`) and references `lib/*.jar` through its Manifest `Class-Path`. Deploy `espressh.jar` and its adjacent `lib/` directory together. **A JDK must still be installed.**
 
-The [guest-bootstrap POM](guest-bootstrap/pom.xml) extracts the Guest Polyglot API from the pinned Espresso SDK for compilation. At runtime Espresso provides that API to each Guest Context. The [runtime POM](runtime/pom.xml) assembles the executable JAR.
+The [guest-bootstrap POM](guest-bootstrap/pom.xml) extracts the Guest Polyglot API from the pinned Espresso SDK for compilation. At runtime Espresso provides that API to each Guest Context. The [runtime POM](runtime/pom.xml) assembles `espressh.jar` and `lib/`.
 
-Espressh prepares a small private Guest classpath in the host JVM's temporary directory, which must be writable. It keeps the public distribution as one JAR and removes the temporary files after confirmed shutdown.
+When a Guest Context is needed, Espressh prepares a small private Guest classpath in the host JVM's temporary directory, which must be writable, and removes the temporary files after confirmed shutdown.
 
 Stop any Espressh instance using the JAR before rebuilding it, or build in a separate directory to avoid replacing a running application's JAR.
 
@@ -79,11 +79,36 @@ hello
 esh> java -version
 ```
 
-You can also copy the JAR to another directory and start it there:
+You can also copy `espressh.jar` together with its adjacent `lib/` directory to another location and start it there:
 
 ```sh
 java -jar espressh.jar
 ```
+
+### Boot-time HostRuntime and line editor selection
+
+By default, `java -jar runtime/target/espressh.jar` runs `init` and `esh` inside Espresso Guest Contexts.
+
+To run built-in JBox (`init`, `esh`, and built-in commands) on `HostRuntime` and defer Espresso Engine initialization until the first Java application or Guest command:
+
+```sh
+java -Despressh.hostruntime=true -jar runtime/target/espressh.jar
+# Or boot directly into esh as PID 1:
+java -Despressh.hostruntime=true -jar runtime/target/espressh.jar jbox:esh
+```
+
+`HostRuntime` is activated **only at boot time** when all three conditions hold:
+
+1. `-Despressh.hostruntime=true` is set on the host JVM.
+2. The boot entry is the built-in `org.espressh.jbox.JBox` targeting `init` or `esh`.
+3. The selected boot artifact matches the running `espressh.jar` (external `--boot` JARs run on the Guest path).
+
+After boot, user applications and explicit `runat` commands run in Espresso Guest JVPs; explicit `runat` targeting lifecycle entries (`esh`, `init`, `shutdown`) in `HostRuntime` mode is rejected with `CONFIG_ERROR`.
+
+In `HostRuntime` mode, `esh` selects a `LineEditor` at boot through `LineEditorProvider`:
+
+- **Optional JLine line editor (`jvk-mod-jline`)**: Loaded automatically from `lib/jvk-mod-jline-*.jar` (using pure-Java `jline-terminal` and `jline-reader`, excluding `jline-native`), providing in-memory command history and line editing with strict single-line foreground handoff.
+- **Built-in fallback (`ShellLineEditor`)**: Used automatically when `lib/jvk-mod-jline-*.jar` is removed from `lib/` or when `-Despressh.lineeditor=none` (or `shell`) is passed at startup.
 
 ### Optional Host startup cache
 
@@ -209,8 +234,9 @@ Unread input stays in the terminal queue when the foreground changes. Each `esh`
 | Command | Purpose |
 | --- | --- |
 | `pwd`, `cd <directory>` | Show or change the working directory |
-| `ls`, `ls -l` | List files |
-| `cat <file>` | Print file contents |
+| `ls`, `ls -l`, `ls -t` | List files |
+| `cat [file ...]` | Print file or standard input contents |
+| `wc`, `head`, `tail`, `sort`, `date`, `sleep` | Built-in text and utility commands available in `HostRuntime` mode |
 | `ps` | List currently active managed processes |
 | `top` | Refresh the process view every two seconds; enter `q` followed by Enter to leave |
 | `top -b -n 1` | Print one process snapshot |
@@ -267,7 +293,8 @@ Enter `Y` or press Enter to coordinate shutdown of all JVPs and exit Espressh. E
 | [jvk-api](jvk-api/) | Public Java API and VTS interfaces for applications |
 | [core](core/) | Processes, VTS, runtime policy, and lifecycle management |
 | [guest-bootstrap](guest-bootstrap/) | Guest API provider, IO, and AWT adapters |
-| [jbox](jbox/) | `init`, `esh`, and command utilities |
-| [runtime](runtime/) | Host entry point, Espresso integration, and single-JAR packaging |
+| [jbox](jbox/) | Zero-dependency `init`, `esh`, `LineEditor` SPI, `jbox.coreutils`, and isolated `jbox.guest` adapter |
+| [jvk-mod-jline](jvk-mod-jline/) | Optional pure-Java JLine `LineEditorProvider` module deployed in `lib/` |
+| [runtime](runtime/) | Host entry point, `HostRuntime`, Espresso integration, and `espressh.jar` + `lib/` packaging |
 
 Only applications that explicitly use JVK features, such as requesting a VTS virtual terminal, need `jvk-api`. Ordinary Java applications have no such dependency. Use Maven `provided` scope when depending on the API. Espressh supplies the API and provider at runtime; applications should not bundle JVK or Espresso implementations.

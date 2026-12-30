@@ -4,9 +4,7 @@ import java.io.PrintStream;
 import org.espressh.api.RuntimeSnapshotDto;
 
 final class RuntimeView {
-  static void display(RuntimeSnapshotDto snapshot, String current) {
-    display(snapshot, current, System.out);
-  }
+  private RuntimeView() {}
 
   static void display(RuntimeSnapshotDto snapshot, String current, PrintStream out) {
     out.println(
