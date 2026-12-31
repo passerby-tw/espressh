@@ -14,6 +14,8 @@ Espressh uses GraalVM Espresso to run Java applications and provides an interact
 
 The `espressh-leyden` branch supports optional Leyden AOT caching for Host startup. Guest standard output and error use direct Espresso interop for flush, with stream bytes carried by EspressoLibs.
 
+`master` focuses on the Java-only Espressh runtime (`HostRuntime` + Espresso). If you need a Polyglot shell and multi-language runtimes (such as GraalJS or GraalWasm), see [TruffleShell](https://github.com/passerby-tw/TruffleShell). The earlier multi-language branches remain available as `espressh-js` and `espressh-python`.
+
 ## How it works
 
 - **JVK** manages processes, virtual terminals, and resource lifecycles.
