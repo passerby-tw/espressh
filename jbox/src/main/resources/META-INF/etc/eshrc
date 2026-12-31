@@ -19,3 +19,14 @@ alias tail=org.espressh.jbox.JBox:tail
 alias sort=org.espressh.jbox.JBox:sort
 alias date=org.espressh.jbox.JBox:date
 alias sleep=org.espressh.jbox.JBox:sleep
+
+alias mkdir=org.espressh.jbox.JBox:mkdir
+alias touch=org.espressh.jbox.JBox:touch
+alias rm=org.espressh.jbox.JBox:rm
+alias cp=org.espressh.jbox.JBox:cp
+alias mv=org.espressh.jbox.JBox:mv
+alias stat=org.espressh.jbox.JBox:stat
+
+alias grep=org.espressh.jbox.JBox:grep
+alias cut=org.espressh.jbox.JBox:cut
+alias uniq=org.espressh.jbox.JBox:uniq

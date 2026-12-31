@@ -93,23 +93,24 @@ class Ring0StaticValidationTest {
     indexDirectory(jlineClasses, index);
     indexDirectory(runtimeClasses, index);
 
-    // Confirm Guest adapter exists separately so our isolation assertion is non-vacuous.
+    // Confirm Guest adapter exists separately and HostPosix is removed.
     assertTrue(
         index.containsKey("org/espressh/jbox/guest/GuestJBox"),
         "Expected isolated GuestJBox adapter class");
+    assertFalse(
+        index.containsKey("org/espressh/runtime/HostPosix"),
+        "M2 must completely remove HostPosix");
 
-    // Seed Ring 0 roots: HostRuntime, HostPosix, JBoxHost, all jbox.coreutils.*, all jline.*.
+    // Seed Ring 0 roots: HostRuntime, JBoxHost, all jbox.coreutils.*, all jline.*.
     Deque<String> queue = new ArrayDeque<>();
     Set<String> ring0Closure = new LinkedHashSet<>();
     List<String> seeds = new ArrayList<>();
     seeds.add("org/espressh/runtime/HostRuntime");
-    seeds.add("org/espressh/runtime/HostPosix");
     seeds.add("org/espressh/jbox/JBoxHost");
     for (String name : index.keySet()) {
       if (name.startsWith("org/espressh/jbox/coreutils/")
           || name.startsWith("org/espressh/jline/")
-          || name.startsWith("org/espressh/runtime/HostRuntime$")
-          || name.startsWith("org/espressh/runtime/HostPosix$")) {
+          || name.startsWith("org/espressh/runtime/HostRuntime$")) {
         seeds.add(name);
       }
     }
@@ -118,7 +119,7 @@ class Ring0StaticValidationTest {
       if (ring0Closure.add(seed)) queue.add(seed);
     }
 
-    // Expand transitive closure across jbox, jline, and HostRuntime/HostPosix helper classes.
+    // Expand transitive closure across jbox, jline, and HostRuntime helper classes.
     while (!queue.isEmpty()) {
       String current = queue.removeFirst();
       ParsedClass parsed = index.get(current);
@@ -126,8 +127,7 @@ class Ring0StaticValidationTest {
       for (String ref : parsed.referencedClasses()) {
         if ((ref.startsWith("org/espressh/jbox/")
                 || ref.startsWith("org/espressh/jline/")
-                || ref.startsWith("org/espressh/runtime/HostRuntime")
-                || ref.startsWith("org/espressh/runtime/HostPosix"))
+                || ref.startsWith("org/espressh/runtime/HostRuntime"))
             && index.containsKey(ref)
             && ring0Closure.add(ref)) {
           queue.add(ref);
@@ -221,6 +221,26 @@ class Ring0StaticValidationTest {
               && !ref.startsWith("org/espressh/jbox/coreutils/")) {
             violations.add(clsName + " in coreutils must not depend on jbox shell class: " + ref);
           }
+        }
+      }
+
+      // 5b. Non-jvk-mod-jline classes (jbox and runtime) must have ZERO org.jline.* references.
+      if (!clsName.startsWith("org/espressh/jline/")) {
+        for (String ref : cls.referencedClasses()) {
+          if (ref.startsWith("org/jline/") || ref.startsWith("org/espressh/jline/")) {
+            violations.add(clsName + " must not depend on JLine outside jvk-mod-jline: " + ref);
+          }
+        }
+      }
+    }
+
+    // Ensure NO class anywhere in jbox or runtime references org.jline.* directly.
+    for (var entry : index.entrySet()) {
+      String clsName = entry.getKey();
+      if (clsName.startsWith("org/espressh/jline/")) continue;
+      for (String ref : entry.getValue().referencedClasses()) {
+        if (ref.startsWith("org/jline/")) {
+          violations.add(clsName + " directly references org.jline.*: " + ref);
         }
       }
     }

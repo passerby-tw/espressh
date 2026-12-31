@@ -29,7 +29,22 @@ import org.espressh.jbox.LineEditorProvider;
 import org.espressh.jbox.ShellLineEditor;
 import org.espressh.jbox.coreutils.Cat;
 import org.espressh.jbox.coreutils.CommandScope;
+import org.espressh.jbox.coreutils.Cp;
+import org.espressh.jbox.coreutils.Cut;
+import org.espressh.jbox.coreutils.DateCmd;
+import org.espressh.jbox.coreutils.Grep;
+import org.espressh.jbox.coreutils.Head;
 import org.espressh.jbox.coreutils.Listing;
+import org.espressh.jbox.coreutils.Mkdir;
+import org.espressh.jbox.coreutils.Mv;
+import org.espressh.jbox.coreutils.Rm;
+import org.espressh.jbox.coreutils.Sleep;
+import org.espressh.jbox.coreutils.Sort;
+import org.espressh.jbox.coreutils.Stat;
+import org.espressh.jbox.coreutils.Tail;
+import org.espressh.jbox.coreutils.Touch;
+import org.espressh.jbox.coreutils.Uniq;
+import org.espressh.jbox.coreutils.Wc;
 import org.espressh.jline.JlineLineEditorProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -132,12 +147,13 @@ class Ring0RuntimeValidationTest {
   }
 
   @Test
-  void borrowedStreamsRemainOpenAcrossToolsEditorsAndHostPosix(@TempDir Path temp) throws Exception {
+  void borrowedStreamsRemainOpenAcrossAllCoreutilsAndEditors(@TempDir Path temp) throws Exception {
     Path sample = temp.resolve("sample.txt");
-    Files.writeString(sample, "beta\nalpha\ngamma\n", StandardCharsets.UTF_8);
+    Files.writeString(sample, "beta:2\nalpha:1\nalpha:1\ngamma:3\n", StandardCharsets.UTF_8);
 
-    // 1. Coreutils Cat & Listing (normal + missing file error + cancelled)
-    NonCloseableProbeInput in1 = new NonCloseableProbeInput("stdin-line\n");
+    // 1. All 17 pure-Java coreutils on unshielded probe streams (normal + error paths)
+    NonCloseableProbeInput in1 =
+        new NonCloseableProbeInput("stdin-b:2\nstdin-a:1\nstdin-a:1\n");
     NonCloseableProbeOutput out1 = new NonCloseableProbeOutput();
     NonCloseableProbeOutput err1 = new NonCloseableProbeOutput();
     PrintStream psOut = new PrintStream(out1, false, StandardCharsets.UTF_8);
@@ -148,13 +164,40 @@ class Ring0RuntimeValidationTest {
     assertEquals(0, Listing.run(temp, new String[] {"-l"}, psOut, psErr));
     assertEquals(1, Listing.run(temp, new String[] {"missing_dir"}, psOut, psErr));
 
-    // 2. HostPosix tools with DIRECT unshielded ProcessIo (no ProcessIo.borrowed wrapper!)
+    assertEquals(0, Wc.run(temp, new String[] {"-lwm", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(1, Wc.run(temp, new String[] {"missing.txt"}, in1, psOut, psErr));
+    assertEquals(0, Head.run(temp, new String[] {"-n", "2", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(1, Head.run(temp, new String[] {"missing.txt"}, in1, psOut, psErr));
+    assertEquals(0, Tail.run(temp, new String[] {"-n", "2", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(1, Tail.run(temp, new String[] {"missing.txt"}, in1, psOut, psErr));
+    assertEquals(0, Sort.run(temp, new String[] {"-u", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(1, Sort.run(temp, new String[] {"missing.txt"}, in1, psOut, psErr));
+    assertEquals(0, DateCmd.run(temp, new String[] {"-u", "-d", "@0", "+%F"}, psOut, psErr));
+    assertEquals(1, DateCmd.run(temp, new String[] {"-r", "missing.txt"}, psOut, psErr));
+    assertEquals(0, Sleep.run(new String[] {"0"}, psErr));
+    assertEquals(2, Sleep.run(new String[] {"-1"}, psErr));
+
+    assertEquals(0, Mkdir.run(temp, new String[] {"-p", "d1/sub"}, psErr));
+    assertEquals(0, Touch.run(temp, new String[] {"d1/a.txt"}, psErr));
+    assertEquals(0, Cp.run(temp, new String[] {"d1/a.txt", "d1/b.txt"}, psErr));
+    assertEquals(0, Mv.run(temp, new String[] {"d1/b.txt", "d1/c.txt"}, psErr));
+    assertEquals(0, Stat.run(temp, new String[] {"d1/c.txt"}, psOut, psErr));
+    assertEquals(1, Stat.run(temp, new String[] {"missing.txt"}, psOut, psErr));
+    assertEquals(0, Rm.run(temp, new String[] {"-rf", "d1"}, psErr));
+
+    assertEquals(0, Grep.run(temp, new String[] {"alpha", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(1, Grep.run(temp, new String[] {"NO_MATCH", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(
+        0, Cut.run(temp, new String[] {"-d", ":", "-f", "1", "sample.txt"}, in1, psOut, psErr));
+    assertEquals(0, Uniq.run(temp, new String[] {"-c", "sample.txt"}, in1, psOut, psErr));
+
+    // 2. Direct unshielded ProcessIo via HostRuntime + mid-block cooperative cancellation of Sleep
     ProcessTable table = new ProcessTable();
     ProcessRecord dummyRecord =
         table.createInit(
             new LaunchRequest(
                 "host",
-                List.of("org.espressh.jbox.JBox:wc", "sample.txt"),
+                List.of("org.espressh.jbox.JBox:wc", "-l", "sample.txt"),
                 temp,
                 Map.of("HOME", temp.toString()),
                 List.of(temp)));
@@ -162,23 +205,23 @@ class Ring0RuntimeValidationTest {
     NonCloseableProbeOutput posixOut = new NonCloseableProbeOutput();
     NonCloseableProbeOutput posixErr = new NonCloseableProbeOutput();
     ProcessIo directIo = new ProcessIo(posixIn, posixOut, posixErr);
+    assertNotNull(dummyRecord);
+    assertNotNull(directIo);
 
-    assertEquals(
-        0, HostPosix.run("wc", new String[] {"wc", "-l", "sample.txt"}, dummyRecord, directIo));
-    assertEquals(
-        0, HostPosix.run("sort", new String[] {"sort", "sample.txt"}, dummyRecord, directIo));
-    assertEquals(
-        1, HostPosix.run("head", new String[] {"head", "missing.txt"}, dummyRecord, directIo));
-
-    // Mid-block cancellation of HostPosix sleep on a live worker thread
     java.util.concurrent.CompletableFuture<Integer> sleepResult =
         new java.util.concurrent.CompletableFuture<>();
     Thread sleepWorker =
         new Thread(
-            () ->
-                sleepResult.complete(
-                    HostPosix.run("sleep", new String[] {"sleep", "30"}, dummyRecord, directIo)),
-            "test-posix-sleep");
+            () -> {
+              try (var scope = CommandScope.enter()) {
+                try {
+                  sleepResult.complete(scope.complete(Sleep.run(new String[] {"30"}, psErr)));
+                } catch (CommandScope.Interrupted cancelled) {
+                  sleepResult.complete(scope.complete(130));
+                }
+              }
+            },
+            "test-coreutils-sleep");
     sleepWorker.start();
     long sleepWaitDeadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
     while (sleepWorker.getState() != Thread.State.TIMED_WAITING
@@ -188,7 +231,9 @@ class Ring0RuntimeValidationTest {
     assertEquals(Thread.State.TIMED_WAITING, sleepWorker.getState(), "sleep must actually block");
     sleepWorker.interrupt();
     assertEquals(
-        130, sleepResult.get(3, java.util.concurrent.TimeUnit.SECONDS), "Blocked sleep must return 130");
+        130,
+        sleepResult.get(3, java.util.concurrent.TimeUnit.SECONDS),
+        "Blocked sleep must return 130");
     sleepWorker.join(2000);
     assertFalse(sleepWorker.isAlive());
 

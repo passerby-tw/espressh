@@ -107,8 +107,8 @@ After boot, user applications and explicit `runat` commands run in Espresso Gues
 
 In `HostRuntime` mode, `esh` selects a `LineEditor` at boot through `LineEditorProvider`:
 
-- **Optional JLine line editor (`jvk-mod-jline`)**: Loaded automatically from `lib/jvk-mod-jline-*.jar` (using pure-Java `jline-terminal` and `jline-reader`, excluding `jline-native`), providing in-memory command history and line editing with strict single-line foreground handoff.
-- **Built-in fallback (`ShellLineEditor`)**: Used automatically when `lib/jvk-mod-jline-*.jar` is removed from `lib/` or when `-Despressh.lineeditor=none` (or `shell`) is passed at startup.
+- **Optional JLine line editor (`jvk-mod-jline`)**: Loaded automatically from `lib/jvk-mod-jline-*.jar` (using pure-Java `jline-terminal` and `jline-reader` only, excluding `jline-native` and `jline-builtins`), providing in-memory command history and line editing with strict single-line foreground handoff.
+- **Built-in fallback (`ShellLineEditor`) and JLine-less distribution**: Used automatically when `-Despressh.lineeditor=none` (or `shell`) is passed at startup, or when `lib/jvk-mod-jline-*.jar` (and `lib/jline-*.jar`) are removed from `lib/`. All built-in `jbox` utilities are zero-dependency pure Java NIO and run identically without any JLine JAR present.
 
 ### Optional Host startup cache
 
@@ -236,7 +236,9 @@ Unread input stays in the terminal queue when the foreground changes. Each `esh`
 | `pwd`, `cd <directory>` | Show or change the working directory |
 | `ls`, `ls -l`, `ls -t` | List files |
 | `cat [file ...]` | Print file or standard input contents |
-| `wc`, `head`, `tail`, `sort`, `date`, `sleep` | Built-in text and utility commands available in `HostRuntime` mode |
+| `mkdir`, `touch`, `rm`, `cp`, `mv`, `stat` | Pure-Java NIO file and directory utilities (`HostRuntime` and Guest modes) |
+| `wc`, `head`, `tail`, `sort`, `grep`, `cut`, `uniq` | Pure-Java NIO text and stream utilities (`HostRuntime` and Guest modes) |
+| `date`, `sleep` | Time display (`java.time`) and cooperatively interruptible sleep (`HostRuntime` and Guest modes) |
 | `ps` | List currently active managed processes |
 | `top` | Refresh the process view every two seconds; enter `q` followed by Enter to leave |
 | `top -b -n 1` | Print one process snapshot |

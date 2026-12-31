@@ -32,7 +32,9 @@ final class HostRuntime {
   private static final Set<String> ALLOWED_TARGETS =
       Set.of(
           "init", "esh", "shutdown", "true", "false", "echo", "pwd", "cat", "ls", "ps", "top",
-          "wc", "head", "tail", "sort", "date", "sleep");
+          "wc", "head", "tail", "sort", "date", "sleep",
+          "mkdir", "touch", "rm", "cp", "mv", "stat",
+          "grep", "cut", "uniq");
 
   private HostRuntime() {}
 
@@ -70,9 +72,6 @@ final class HostRuntime {
       throw new IllegalStateException("HostRuntime requires JvkProcessApi");
     }
     String[] hostArgs = extractArgs(process.request().argv());
-    if (hostArgs.length > 0 && HostPosix.TARGETS.contains(hostArgs[0])) {
-      return HostPosix.run(hostArgs[0], hostArgs, process, io);
-    }
     JvkSystem hostSys = api.toHostSystem();
     InputStream safeIn = new NonClosingInputStream(io.in());
     NonClosingOutputStream safeOutStream = new NonClosingOutputStream(io.out());
