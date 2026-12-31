@@ -1,18 +1,29 @@
 package org.espressh.runtime;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.espressh.api.IoBindingDto;
+import org.espressh.api.PipeDto;
+import org.espressh.api.StreamBindingDto;
 import org.espressh.core.*;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.*;
 
 /** Caller-bound projection of JVK's public process interface. Never exports Kernel objects. */
 public final class JvkProcessApi implements ProxyObject, AutoCloseable {
+  private static final int PIPE_CAPACITY = 65_536;
+  private static final int MAX_IO_CHUNK = 65_536;
+  private static final int MAX_OPEN_ENDPOINTS = 256;
+
   private final ProcessTable table;
   private final EspressoRuntimeProvider provider;
   private final Function<String, RuntimeProfile> profiles;
@@ -20,6 +31,9 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
   private final long caller, terminal;
   private final boolean allowed;
   private final Map<Long, CompletableFuture<Void>> children = new ConcurrentHashMap<>();
+  private final AtomicLong nextHandleId = new AtomicLong(1L);
+  private final ConcurrentHashMap<Long, OwnedEndpoint> endpoints = new ConcurrentHashMap<>();
+  private volatile ForegroundGroup activeGroup;
   private TerminalAppletWorker worker;
   private LaunchRequest workerSnapshot;
   private String dispatcher;
@@ -263,11 +277,85 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
                 requestShutdown();
                 return null;
               };
-      case "spawn" ->
+      case "openPipe" ->
+          (ProxyExecutable)
+              a -> {
+                requireNone(a);
+                PipeDto p = openPipe();
+                return immutable(Map.of("readEnd", p.readEnd(), "writeEnd", p.writeEnd()));
+              };
+      case "readIo" ->
+          (ProxyExecutable)
+              a -> {
+                if (a.length != 2 || !a[0].fitsInLong() || !a[1].fitsInInt()) {
+                  throw new IllegalArgumentException("CONFIG_ERROR: expected readEnd, maxBytes");
+                }
+                int requested = a[1].asInt();
+                if (requested <= 0 || requested > MAX_IO_CHUNK) {
+                  throw new IllegalArgumentException("CONFIG_ERROR: invalid readIo length");
+                }
+                try {
+                  byte[] tmp = new byte[requested];
+                  int n = readIo(a[0].asLong(), tmp, 0, requested);
+                  byte[] snapshot = n < 0 ? new byte[0] : Arrays.copyOf(tmp, n);
+                  return wrapGuestBytes(snapshot);
+                } catch (IOException failure) {
+                  throw new UncheckedIOException(failure);
+                }
+              };
+      case "writeIo" ->
+          (ProxyExecutable)
+              a -> {
+                if (a.length != 2 || !a[0].fitsInLong()) {
+                  throw new IllegalArgumentException("CONFIG_ERROR: expected writeEnd, byte[]");
+                }
+                try {
+                  byte[] chunk = unwrapGuestBytes(a[1]);
+                  writeIo(a[0].asLong(), chunk, 0, chunk.length);
+                  return null;
+                } catch (IOException failure) {
+                  throw new UncheckedIOException(failure);
+                }
+              };
+      case "closeIo" ->
           (ProxyExecutable)
               a -> {
                 requireOne(a);
-                return spawn(snapshot(a[0]));
+                if (!a[0].fitsInLong()) {
+                  throw new KernelException(ErrorCode.CONFIG_ERROR, "Expected endpoint ID");
+                }
+                closeIo(a[0].asLong());
+                return null;
+              };
+      case "openForegroundGroup" ->
+          (ProxyExecutable)
+              a -> {
+                requireNone(a);
+                return openForegroundGroup();
+              };
+      case "closeForegroundGroup" ->
+          (ProxyExecutable)
+              a -> {
+                requireOne(a);
+                if (!a[0].fitsInLong()) {
+                  throw new KernelException(ErrorCode.CONFIG_ERROR, "Expected foreground group ID");
+                }
+                closeForegroundGroup(a[0].asLong());
+                return null;
+              };
+      case "spawn" ->
+          (ProxyExecutable)
+              a -> {
+                if (a.length == 1) {
+                  return spawn(snapshot(a[0]));
+                }
+                if (a.length == 3) {
+                  if (!a[2].fitsInLong()) {
+                    throw new KernelException(ErrorCode.CONFIG_ERROR, "Expected long groupId");
+                  }
+                  return spawn(snapshot(a[0]), snapshotIo(a[1]), a[2].asLong());
+                }
+                throw new IllegalArgumentException("CONFIG_ERROR: expected 1 or 3 spawn arguments");
               };
       case "waitOutcome" ->
           (ProxyExecutable)
@@ -296,6 +384,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
               "runtimeList",
               "processList",
               "kill",
+              "openPipe",
+              "readIo",
+              "writeIo",
+              "closeIo",
+              "openForegroundGroup",
+              "closeForegroundGroup",
               "spawn",
               "startProcess",
               "waitOutcome",
@@ -317,6 +411,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
                     "runtimeList",
                     "processList",
                     "kill",
+                    "openPipe",
+                    "readIo",
+                    "writeIo",
+                    "closeIo",
+                    "openForegroundGroup",
+                    "closeForegroundGroup",
                     "spawn",
                     "startProcess",
                     "waitOutcome",
@@ -416,12 +516,12 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
         boolean nested = packagedShell != null
             || distribution && request.argv().get(0).equals(ownerDispatcher + ":esh");
         boolean shutdown = distribution && request.argv().get(0).equals(ownerDispatcher + ":shutdown");
-        boolean hostLifecycle =
-            provider.canRunHost(request) && (nested || shutdown);
+        boolean hostChild = provider.canRunHost(request);
         boolean outputApplet =
             distribution
-                && request.redirectsOutput()
-                && request.argv().get(0).startsWith(ownerDispatcher + ":");
+                && ((request.redirectsOutput()
+                        && request.argv().get(0).startsWith(ownerDispatcher + ":"))
+                    || isInspectionTarget(request, ownerDispatcher));
         var child = table.spawn(caller, request);
         boolean foreground = false;
         try {
@@ -447,7 +547,7 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
             foreground = true;
           }
           var execution =
-              hostLifecycle
+              hostChild
                   ? provider.startHost(
                       child,
                       profile,
@@ -691,11 +791,21 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
       long foreground = inspectionOwner >= 0 ? inspectionOwner : caller;
       long inspectionTerminal = inspectionOwner >= 0
           ? kernel.processTerminal(inspectionOwner) : terminal;
-      long currentForeground = vts.foreground(inspectionTerminal);
+      boolean terminalOk;
+      if (inspectionTerminal >= 0) {
+        long currentForeground = vts.foreground(inspectionTerminal);
+        terminalOk =
+            currentForeground == foreground
+                || (inspectionOwner >= 0
+                    && (currentForeground == caller
+                        || (currentForeground > 0
+                            && table.inspect(currentForeground).parentPid() == foreground)));
+      } else {
+        terminalOk = appletInspection && inspectionOwner >= 0;
+      }
       if (table.inspect(caller).state() != ProcessState.RUNNING
-          || inspectionOwner >= 0 && table.inspect(inspectionOwner).state() != ProcessState.RUNNING
-          || (currentForeground != foreground
-              && !(inspectionOwner >= 0 && currentForeground == caller))) {
+          || (inspectionOwner >= 0 && table.inspect(inspectionOwner).state() != ProcessState.RUNNING)
+          || !terminalOk) {
         throw denied("Caller is not running foreground");
       }
     }
@@ -833,12 +943,22 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
           long foreground = inspectionOwner >= 0 ? inspectionOwner : caller;
           long inspectionTerminal =
               inspectionOwner >= 0 ? kernel.processTerminal(inspectionOwner) : terminal;
-          long currentForeground = vts.foreground(inspectionTerminal);
+          boolean terminalOk;
+          if (inspectionTerminal >= 0) {
+            long currentForeground = vts.foreground(inspectionTerminal);
+            terminalOk =
+                currentForeground == foreground
+                    || (inspectionOwner >= 0
+                        && (currentForeground == caller
+                            || (currentForeground > 0
+                                && table.inspect(currentForeground).parentPid() == foreground)));
+          } else {
+            terminalOk = appletInspection && inspectionOwner >= 0;
+          }
           if (table.inspect(caller).state() != ProcessState.RUNNING
-              || inspectionOwner >= 0
-                  && table.inspect(inspectionOwner).state() != ProcessState.RUNNING
-              || (currentForeground != foreground
-                  && !(inspectionOwner >= 0 && currentForeground == caller))) {
+              || (inspectionOwner >= 0
+                  && table.inspect(inspectionOwner).state() != ProcessState.RUNNING)
+              || !terminalOk) {
             throw denied("Caller is not running foreground");
           }
         }
@@ -858,8 +978,46 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
       }
 
       @Override
+      public PipeDto openPipe() {
+        return JvkProcessApi.this.openPipe();
+      }
+
+      @Override
+      public int readIo(long readEnd, byte[] buffer, int offset, int length) throws IOException {
+        return JvkProcessApi.this.readIo(readEnd, buffer, offset, length);
+      }
+
+      @Override
+      public void writeIo(long writeEnd, byte[] buffer, int offset, int length) throws IOException {
+        JvkProcessApi.this.writeIo(writeEnd, buffer, offset, length);
+      }
+
+      @Override
+      public void closeIo(long endpointId) {
+        JvkProcessApi.this.closeIo(endpointId);
+      }
+
+      @Override
+      public long openForegroundGroup() {
+        return JvkProcessApi.this.openForegroundGroup();
+      }
+
+      @Override
+      public void closeForegroundGroup(long groupId) {
+        JvkProcessApi.this.closeForegroundGroup(groupId);
+      }
+
+      @Override
       public long spawn(org.espressh.api.LaunchRequestDto request) {
         return JvkProcessApi.this.spawn(toLaunchRequest(request));
+      }
+
+      @Override
+      public long spawn(
+          org.espressh.api.LaunchRequestDto request, IoBindingDto io, long groupId) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(io, "io");
+        return JvkProcessApi.this.spawn(toLaunchRequest(request), io, groupId);
       }
 
       @Override
@@ -968,17 +1126,34 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
   @Override
   public void close() {
     TerminalAppletWorker w;
+    ForegroundGroup g;
     boolean first;
     synchronized (this) {
       first = !closed;
-      if (first) { closed = true; closingThread = Thread.currentThread(); }
-      else if (closingThread == Thread.currentThread()) return;
+      if (first) {
+        closed = true;
+        closingThread = Thread.currentThread();
+        g = activeGroup;
+        activeGroup = null;
+        if (g != null) g.closed = true;
+      } else if (closingThread == Thread.currentThread()) {
+        return;
+      } else {
+        g = null;
+      }
       w = worker;
     }
     if (!first) { ownedCleanup.join(); return; }
     // Complete outside the lock, before owned cleanup can block.
     closeFuture.complete(null);
     try {
+      for (var ep : endpoints.values()) {
+        ep.closeParent();
+      }
+      endpoints.clear();
+      if (g != null) {
+        g.abortForOwnerClose();
+      }
       for (var endpoint : processEndpoints) endpoint.ownerClosed();
       for (var frontend : frontends) frontend.ownerClosed();
       frontends.clear();
@@ -991,6 +1166,9 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
         for (var completion : children.values()) {
           completion.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         }
+      }
+      if (g != null) {
+        g.releaseAnchorForeground();
       }
       processEndpoints.clear();
       ownedCleanup.complete(null);
@@ -1105,5 +1283,733 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
         throw denied("Projection is immutable");
       }
     };
+  }
+
+  private static final class OwnedEndpoint {
+    final long id;
+    final BytePipe pipe;
+    final InputStream parentReader;
+    final OutputStream parentWriter;
+    final Object ioMonitor = new Object();
+    private volatile boolean closed;
+
+    OwnedEndpoint(long id, BytePipe pipe, InputStream parentReader, OutputStream parentWriter) {
+      this.id = id;
+      this.pipe = pipe;
+      this.parentReader = parentReader;
+      this.parentWriter = parentWriter;
+    }
+
+    synchronized InputStream acquireChildReader() {
+      if (closed || parentReader == null) {
+        throw new KernelException(
+            ErrorCode.CONFIG_ERROR, "Invalid or closed pipe read endpoint: " + id);
+      }
+      try {
+        return pipe.acquireReader();
+      } catch (IOException closedPipe) {
+        throw new KernelException(
+            ErrorCode.RESOURCE_CLOSED, "Pipe read endpoint is closed: " + id, closedPipe);
+      }
+    }
+
+    synchronized OutputStream acquireChildWriter() {
+      if (closed || parentWriter == null) {
+        throw new KernelException(
+            ErrorCode.CONFIG_ERROR, "Invalid or closed pipe write endpoint: " + id);
+      }
+      try {
+        return pipe.acquireWriter();
+      } catch (IOException closedPipe) {
+        throw new KernelException(
+            ErrorCode.RESOURCE_CLOSED, "Pipe write endpoint is closed: " + id, closedPipe);
+      }
+    }
+
+    int read(byte[] buf, int off, int len) throws IOException {
+      Objects.checkFromIndexSize(off, len, buf.length);
+      if (parentReader == null) {
+        throw new IOException("Endpoint " + id + " is not a pipe read endpoint");
+      }
+      if (closed) throw new IOException("Pipe endpoint closed");
+      if (len == 0) return 0;
+      synchronized (ioMonitor) {
+        if (closed) throw new IOException("Pipe endpoint closed");
+        return parentReader.read(buf, off, len);
+      }
+    }
+
+    void write(byte[] buf, int off, int len) throws IOException {
+      Objects.checkFromIndexSize(off, len, buf.length);
+      if (parentWriter == null) {
+        throw new IOException("Endpoint " + id + " is not a pipe write endpoint");
+      }
+      if (closed) throw new IOException("Pipe endpoint closed");
+      synchronized (ioMonitor) {
+        if (closed) throw new IOException("Pipe endpoint closed");
+        parentWriter.write(buf, off, len);
+      }
+    }
+
+    synchronized void closeParent() {
+      if (closed) return;
+      closed = true;
+      if (parentReader != null) {
+        try {
+          parentReader.close();
+        } catch (IOException ignored) {
+        }
+      }
+      if (parentWriter != null) {
+        try {
+          parentWriter.close();
+        } catch (IOException ignored) {
+        }
+      }
+    }
+  }
+
+  private final class ForegroundGroup {
+    final long groupId;
+    final Set<Long> memberPids = ConcurrentHashMap.newKeySet();
+    final Set<AutoCloseable> groupHandles = ConcurrentHashMap.newKeySet();
+    final Runnable interruptCallback = this::interruptAll;
+    private final java.util.concurrent.atomic.AtomicBoolean anchorReleased =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    volatile long anchorPid = -1L;
+    ProcessIo vtIo;
+    boolean stdinClaimed;
+    volatile boolean interrupted;
+    volatile boolean closed;
+
+    ForegroundGroup(long groupId) {
+      this.groupId = groupId;
+    }
+
+    private void closeAllHandles() {
+      for (AutoCloseable handle : groupHandles) {
+        try {
+          handle.close();
+        } catch (Exception ignored) {
+        }
+      }
+    }
+
+    void interruptAll() {
+      interrupted = true;
+      closeAllHandles();
+      long anchor = anchorPid;
+      if (anchor > 0) {
+        try {
+          vts.releaseProcessIo(terminal, anchor);
+        } catch (RuntimeException ignored) {
+        }
+      }
+      JVK ownerKernel = processKernel != null ? processKernel : kernel;
+      if (ownerKernel != null) {
+        for (long pid : memberPids) {
+          if (!table.inspect(pid).state().terminal()) {
+            try {
+              ownerKernel.stopOwnedChild(caller, pid);
+            } catch (RuntimeException ignored) {
+            }
+          }
+        }
+      }
+    }
+
+    void abortPeersOnStartupFailure(long failedPid) {
+      closeAllHandles();
+      long anchor = anchorPid;
+      if (anchor > 0) {
+        try {
+          vts.releaseProcessIo(terminal, anchor);
+        } catch (RuntimeException ignored) {
+        }
+      }
+      JVK ownerKernel = processKernel != null ? processKernel : kernel;
+      if (ownerKernel != null) {
+        for (long pid : memberPids) {
+          if (pid != failedPid && !table.inspect(pid).state().terminal()) {
+            try {
+              ownerKernel.stopOwnedChild(caller, pid);
+            } catch (RuntimeException ignored) {
+            }
+          }
+        }
+      }
+    }
+
+    void abortForOwnerClose() {
+      interrupted = true;
+      closeAllHandles();
+      long anchor = anchorPid;
+      if (anchor > 0) {
+        try {
+          vts.releaseProcessIo(terminal, anchor);
+        } catch (RuntimeException ignored) {
+        }
+      }
+    }
+
+    void releaseAnchorForeground() {
+      long anchor = anchorPid;
+      if (anchor <= 0 || !anchorReleased.compareAndSet(false, true)) {
+        return;
+      }
+      if (kernel != null) {
+        kernel.unregisterGroupInterrupt(anchor, interruptCallback);
+      }
+      try {
+        vts.releaseProcessIo(terminal, anchor);
+        if (vts.foreground(terminal) == anchor) {
+          vts.foregroundCompleted(terminal, anchor);
+        }
+      } catch (KernelException gone) {
+        if (gone.code() != ErrorCode.RESOURCE_CLOSED) throw gone;
+      }
+    }
+
+    void finishAndRestoreForeground() {
+      try {
+        boolean needStop = interrupted;
+        if (!needStop) {
+          for (long pid : memberPids) {
+            if (!table.inspect(pid).state().terminal()) {
+              needStop = true;
+              break;
+            }
+          }
+        }
+        if (needStop) {
+          closeAllHandles();
+          JVK ownerKernel = processKernel != null ? processKernel : kernel;
+          if (ownerKernel != null) {
+            for (long pid : memberPids) {
+              if (!table.inspect(pid).state().terminal()) {
+                try {
+                  ownerKernel.stopOwnedChild(caller, pid);
+                } catch (RuntimeException ignored) {
+                }
+              }
+            }
+          }
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        List<Long> unconfirmed = new ArrayList<>();
+        for (long pid : memberPids) {
+          CompletableFuture<Void> completion = children.get(pid);
+          if (completion == null) continue;
+          try {
+            completion.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+          } catch (InterruptedException interrupt) {
+            Thread.currentThread().interrupt();
+            unconfirmed.add(pid);
+          } catch (ExecutionException | TimeoutException failed) {
+            unconfirmed.add(pid);
+          }
+        }
+        if (!unconfirmed.isEmpty()) {
+          throw new KernelException(
+              ErrorCode.TIMEOUT,
+              "Unconfirmed foreground group cleanup for PIDs " + unconfirmed);
+        }
+      } finally {
+        releaseAnchorForeground();
+      }
+    }
+  }
+
+  public synchronized PipeDto openPipe() {
+    processAuthorized();
+    if (endpoints.size() + 2 > MAX_OPEN_ENDPOINTS) {
+      throw new KernelException(
+          ErrorCode.INVALID_STATE, "Too many open pipe endpoints (limit " + MAX_OPEN_ENDPOINTS + ")");
+    }
+    BytePipe pipe = new BytePipe(PIPE_CAPACITY);
+    final InputStream reader;
+    final OutputStream writer;
+    try {
+      reader = pipe.acquireReader();
+      writer = pipe.acquireWriter();
+    } catch (IOException impossible) {
+      throw new KernelException(ErrorCode.START_FAILED, "Cannot initialize pipe endpoints", impossible);
+    }
+    long readId = nextHandleId.getAndIncrement();
+    long writeId = nextHandleId.getAndIncrement();
+    OwnedEndpoint readEp = new OwnedEndpoint(readId, pipe, reader, null);
+    OwnedEndpoint writeEp = new OwnedEndpoint(writeId, pipe, null, writer);
+    endpoints.put(readId, readEp);
+    endpoints.put(writeId, writeEp);
+    if (closed) {
+      endpoints.remove(readId, readEp);
+      endpoints.remove(writeId, writeEp);
+      readEp.closeParent();
+      writeEp.closeParent();
+      throw callerStopped();
+    }
+    return new PipeDto(readId, writeId);
+  }
+
+  public int readIo(long readEnd, byte[] buffer, int offset, int length) throws IOException {
+    processAuthorized();
+    OwnedEndpoint ep = endpoints.get(readEnd);
+    if (ep == null) {
+      throw new IOException("Unknown or closed pipe endpoint: " + readEnd);
+    }
+    return ep.read(buffer, offset, length);
+  }
+
+  public void writeIo(long writeEnd, byte[] buffer, int offset, int length) throws IOException {
+    processAuthorized();
+    OwnedEndpoint ep = endpoints.get(writeEnd);
+    if (ep == null) {
+      throw new IOException("Unknown or closed pipe endpoint: " + writeEnd);
+    }
+    ep.write(buffer, offset, length);
+  }
+
+  public void closeIo(long endpointId) {
+    if (endpointId <= 0) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Invalid pipe endpoint ID");
+    }
+    OwnedEndpoint ep = endpoints.remove(endpointId);
+    if (ep != null) {
+      ep.closeParent();
+    }
+  }
+
+  public synchronized long openForegroundGroup() {
+    authorize();
+    if (!shellCaller || terminal < 0 || kernel == null || vts.closing(terminal)) {
+      throw denied("Foreground group requires a running foreground shell");
+    }
+    if (activeGroup != null && !activeGroup.closed) {
+      throw new KernelException(ErrorCode.INVALID_STATE, "A foreground group is already open");
+    }
+    long id = nextHandleId.getAndIncrement();
+    activeGroup = new ForegroundGroup(id);
+    return id;
+  }
+
+  public void closeForegroundGroup(long groupId) {
+    if (groupId <= 0) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Invalid foreground group ID");
+    }
+    ForegroundGroup g;
+    synchronized (this) {
+      g = activeGroup;
+      if (g == null || g.groupId != groupId) {
+        return;
+      }
+      activeGroup = null;
+      g.closed = true;
+    }
+    g.finishAndRestoreForeground();
+  }
+
+  public long spawn(LaunchRequest request, IoBindingDto io, long groupId) {
+    Objects.requireNonNull(request, "request");
+    Objects.requireNonNull(io, "io");
+    if (groupId < 0) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Invalid foreground group ID");
+    }
+    if (request.redirectsOutput()) {
+      throw new KernelException(
+          ErrorCode.CONFIG_ERROR,
+          "Redirection must be specified in IoBindingDto when explicit IO bindings are used");
+    }
+    synchronized (this) {
+      processAuthorized();
+      ForegroundGroup group = null;
+      if (groupId > 0) {
+        if (!shellCaller || !allowed || terminal < 0 || kernel == null) {
+          throw denied("Foreground group spawn requires foreground shell authority");
+        }
+        group = activeGroup;
+        if (group == null || group.groupId != groupId || group.closed) {
+          throw new KernelException(ErrorCode.INVALID_STATE, "Unknown or closed foreground group: " + groupId);
+        }
+        if (group.interrupted) {
+          throw new KernelException(ErrorCode.SOURCE_CLOSED, "Foreground group interrupted");
+        }
+      }
+      if (!allowed
+          && (!request.runtimeId().equals(table.inspect(caller).request().runtimeId())
+              || JavaInvocation.selectsHome(request))) {
+        throw denied("Ordinary child must use its caller's Guest runtime");
+      }
+      if (kernel != null && kernel.packagedShell(request, shellDispatcher) != null) {
+        throw new KernelException(
+            ErrorCode.CONFIG_ERROR, "Terminal lifecycle target cannot use explicit IO bindings");
+      }
+      rejectDisallowedBoundTarget(request);
+
+      boolean hostChild = provider.canRunHost(request);
+      RuntimeProfile profile;
+      if (hostChild) {
+        profile = profile(request.runtimeId());
+      } else {
+        var prepared =
+            allowed && kernel != null
+                ? kernel.prepareLaunch(request)
+                : JavaInvocation.prepare(
+                    request,
+                    this::profile,
+                    home -> {
+                      throw denied("Guest JavaHome selection requires JVK authority");
+                    });
+        request = prepared.request();
+        profile = prepared.profile();
+      }
+      rejectDisallowedBoundTarget(request);
+
+      Path outFile =
+          StreamBindingDto.FILE.equals(io.stdout.mode)
+              ? resolveBoundFilePath(request.cwd(), io.stdout.path, "stdout")
+              : null;
+      Path errFile =
+          StreamBindingDto.FILE.equals(io.stderr.mode)
+              ? resolveBoundFilePath(request.cwd(), io.stderr.path, "stderr")
+              : null;
+      LaunchRequest effectiveRequest =
+          (outFile == null && errFile == null)
+              ? request
+              : new LaunchRequest(
+                  request.runtimeId(),
+                  request.argv(),
+                  request.cwd(),
+                  request.environment(),
+                  request.classpath(),
+                  outFile,
+                  outFile != null && io.stdout.append,
+                  errFile,
+                  errFile != null && io.stderr.append);
+
+      List<AutoCloseable> acquiredHandles = new ArrayList<>(3);
+      boolean handedOff = false;
+      try {
+        InputStream customIn = resolveBoundInput(effectiveRequest.cwd(), io.stdin, acquiredHandles);
+        OutputStream customOut = resolveBoundOutput(io.stdout, acquiredHandles);
+        OutputStream customErr = resolveBoundOutput(io.stderr, acquiredHandles);
+
+        synchronized (table) {
+          processAuthorized();
+          if (group != null) {
+            if (group.closed || group.interrupted) {
+              throw new KernelException(ErrorCode.SOURCE_CLOSED, "Foreground group interrupted");
+            }
+            if (vts.closing(terminal)) {
+              throw new KernelException(ErrorCode.RESOURCE_CLOSED, "Terminal closing");
+            }
+            long expectedFg = group.anchorPid < 0 ? caller : group.anchorPid;
+            if (vts.foreground(terminal) != expectedFg) {
+              throw denied("Caller does not own terminal foreground");
+            }
+            if (StreamBindingDto.INHERIT.equals(io.stdin.mode)) {
+              if (group.stdinClaimed) {
+                throw new KernelException(
+                    ErrorCode.CONFIG_ERROR,
+                    "At most one member of a foreground group may inherit terminal stdin");
+              }
+              group.stdinClaimed = true;
+            }
+          } else if ((customOut == null || customErr == null) && effectiveIo == null) {
+            throw denied("Caller IO is not initialized");
+          }
+
+          var child = table.spawn(caller, effectiveRequest);
+          boolean anchoredHere = false;
+          try {
+            if (group != null) {
+              group.memberPids.add(child.pid());
+              group.groupHandles.addAll(acquiredHandles);
+              if (group.anchorPid < 0) {
+                group.anchorPid = child.pid();
+                kernel.registerGroupInterrupt(child.pid(), group.interruptCallback);
+                vts.pushForeground(terminal, caller, child.pid());
+                group.vtIo = vts.processIo(terminal, child.pid());
+                anchoredHere = true;
+              }
+            }
+
+            InputStream finalIn;
+            if (customIn != null) {
+              finalIn = customIn;
+            } else if (group != null) {
+              finalIn =
+                  ProcessIo.borrowed(
+                          group.vtIo.in(),
+                          OutputStream.nullOutputStream(),
+                          OutputStream.nullOutputStream())
+                      .in();
+            } else {
+              finalIn = InputStream.nullInputStream();
+            }
+
+            OutputStream inheritedOut = group != null ? group.vtIo.out() : effectiveIo.out();
+            OutputStream inheritedErr = group != null ? group.vtIo.err() : effectiveIo.err();
+            OutputStream finalOut =
+                customOut != null ? customOut : ProcessIo.borrowOutput(inheritedOut);
+            OutputStream finalErr =
+                customErr != null ? customErr : ProcessIo.borrowOutput(inheritedErr);
+            ProcessIo childIo = new ProcessIo(finalIn, finalOut, finalErr);
+
+            boolean distribution =
+                allowed
+                    && kernel != null
+                    && !shellDispatcher.isEmpty()
+                    && kernel.sameDistribution(shellClasspath, effectiveRequest);
+            boolean inspectionApplet =
+                distribution && isInspectionTarget(effectiveRequest, shellDispatcher);
+
+            var childApi =
+                new JvkProcessApi(table, provider, profiles, vts, -1, child.pid(), false);
+            if (terminalKernel != null) childApi.forTerminals(terminalKernel);
+            if (inspectionApplet) {
+              childApi.appletInspection = true;
+              childApi.inspectionOwner = caller;
+              childApi.kernel = kernel;
+            }
+            List<AutoCloseable> abortHandles = List.copyOf(acquiredHandles);
+            childApi.processIoAbort =
+                () -> {
+                  for (AutoCloseable h : abortHandles) {
+                    try {
+                      h.close();
+                    } catch (Exception ignored) {
+                    }
+                  }
+                };
+
+            var execution =
+                hostChild
+                    ? provider.startHost(child, profile, childIo, childApi)
+                    : provider.start(child, profile, childIo, childApi);
+            handedOff = true;
+            children.put(child.pid(), execution.cleanupCompletion());
+
+            if (group != null) {
+              ForegroundGroup watchedGroup = group;
+              long childPid = child.pid();
+              var ready = execution.readyCompletion();
+              ready.whenComplete(
+                  (unused, failure) -> {
+                    if (failure == null) return;
+                    ProcessState st = child.state();
+                    if (st == ProcessState.STARTING || st == ProcessState.FAILED) {
+                      kernel.dispatchControl(
+                          () -> watchedGroup.abortPeersOnStartupFailure(childPid));
+                    }
+                  });
+              execution
+                  .cleanupCompletion()
+                  .whenComplete(
+                      (unused, failure) -> {
+                        if (failure != null) {
+                          kernel.dispatchControl(
+                              () -> watchedGroup.abortPeersOnStartupFailure(childPid));
+                          return;
+                        }
+                        var outcome = child.outcome().orElse(null);
+                        if (outcome != null
+                            && outcome.state() == ProcessState.FAILED
+                            && (ready.isCompletedExceptionally()
+                                || outcome.error() == ErrorCode.ENTRY_NOT_FOUND)) {
+                          kernel.dispatchControl(
+                              () -> watchedGroup.abortPeersOnStartupFailure(childPid));
+                        }
+                      });
+            }
+            return child.pid();
+          } catch (RuntimeException | Error startFailure) {
+            if (group != null) {
+              group.memberPids.remove(child.pid());
+              group.groupHandles.removeAll(acquiredHandles);
+              if (anchoredHere) {
+                group.anchorPid = -1L;
+                group.vtIo = null;
+                kernel.unregisterGroupInterrupt(child.pid(), group.interruptCallback);
+                try {
+                  vts.releaseProcessIo(terminal, child.pid());
+                  if (vts.foreground(terminal) == child.pid()) {
+                    vts.foregroundCompleted(terminal, child.pid());
+                  }
+                } catch (RuntimeException ignored) {
+                }
+              }
+            }
+            if (!child.state().terminal()) {
+              child.requestStop();
+              child.confirm(
+                  ProcessOutcome.failed(ErrorCode.START_FAILED, "Managed start failed"));
+            }
+            throw startFailure;
+          }
+        }
+      } finally {
+        if (!handedOff) {
+          for (AutoCloseable h : acquiredHandles) {
+            try {
+              h.close();
+            } catch (Exception ignored) {
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private InputStream resolveBoundInput(
+      Path cwd, StreamBindingDto spec, List<AutoCloseable> acquired) {
+    return switch (spec.mode) {
+      case StreamBindingDto.INHERIT -> null;
+      case StreamBindingDto.NULL -> InputStream.nullInputStream();
+      case StreamBindingDto.PIPE -> {
+        OwnedEndpoint ep = endpoints.get(spec.endpointId);
+        if (ep == null) {
+          throw new KernelException(
+              ErrorCode.CONFIG_ERROR, "Unknown or closed pipe endpoint: " + spec.endpointId);
+        }
+        InputStream reader = ep.acquireChildReader();
+        acquired.add(reader);
+        yield reader;
+      }
+      case StreamBindingDto.FILE -> {
+        if (spec.append) {
+          throw new KernelException(ErrorCode.CONFIG_ERROR, "stdin FILE binding cannot use append");
+        }
+        Path file = resolveBoundFilePath(cwd, spec.path, "stdin");
+        try {
+          InputStream in = Files.newInputStream(file);
+          acquired.add(in);
+          yield in;
+        } catch (IOException | SecurityException failure) {
+          throw new KernelException(
+              ErrorCode.START_FAILED, "Cannot open redirected stdin: " + failure.getMessage(), failure);
+        }
+      }
+      default ->
+          throw new KernelException(
+              ErrorCode.CONFIG_ERROR, "Unsupported stdin binding mode: " + spec.mode);
+    };
+  }
+
+  private OutputStream resolveBoundOutput(StreamBindingDto spec, List<AutoCloseable> acquired) {
+    return switch (spec.mode) {
+      case StreamBindingDto.INHERIT -> null;
+      case StreamBindingDto.NULL, StreamBindingDto.FILE -> OutputStream.nullOutputStream();
+      case StreamBindingDto.PIPE -> {
+        OwnedEndpoint ep = endpoints.get(spec.endpointId);
+        if (ep == null) {
+          throw new KernelException(
+              ErrorCode.CONFIG_ERROR, "Unknown or closed pipe endpoint: " + spec.endpointId);
+        }
+        OutputStream writer = ep.acquireChildWriter();
+        acquired.add(writer);
+        yield writer;
+      }
+      default ->
+          throw new KernelException(
+              ErrorCode.CONFIG_ERROR, "Unsupported output binding mode: " + spec.mode);
+    };
+  }
+
+  private static Path resolveBoundFilePath(Path cwd, String raw, String streamName) {
+    if (raw == null || raw.isEmpty()) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Empty path for " + streamName);
+    }
+    try {
+      return cwd.resolve(raw).toAbsolutePath().normalize();
+    } catch (RuntimeException invalid) {
+      throw new KernelException(
+          ErrorCode.CONFIG_ERROR, "Invalid file path for " + streamName + ": " + raw, invalid);
+    }
+  }
+
+  private static void rejectDisallowedBoundTarget(LaunchRequest request) {
+    if (request.argv().isEmpty()) return;
+    String first = request.argv().get(0);
+    String target = null;
+    List<String> tail = List.of();
+    int colon = first.indexOf(':');
+    if (colon > 0) {
+      target = first.substring(colon + 1);
+      tail = request.argv().subList(1, request.argv().size());
+    } else if ("org.espressh.jbox.JBox".equals(first) && request.argv().size() >= 2) {
+      target = request.argv().get(1);
+      tail = request.argv().subList(2, request.argv().size());
+    }
+    if (target == null) return;
+    if (Set.of("init", "esh", "shutdown").contains(target)) {
+      throw new KernelException(
+          ErrorCode.CONFIG_ERROR,
+          "Terminal lifecycle target cannot use explicit IO bindings: " + target);
+    }
+    if ("top".equals(target) && !tail.equals(List.of("-b", "-n", "1"))) {
+      throw new KernelException(
+          ErrorCode.CONFIG_ERROR,
+          "Interactive top cannot use explicit IO bindings; use 'top -b -n 1'");
+    }
+  }
+
+  private static boolean isInspectionTarget(LaunchRequest request, String ownerDispatcher) {
+    if (request.argv().isEmpty()) return false;
+    String first = request.argv().get(0);
+    if (first.equals(ownerDispatcher + ":ps") || first.equals(ownerDispatcher + ":top")) {
+      return true;
+    }
+    return first.equals(ownerDispatcher)
+        && request.argv().size() >= 2
+        && ("ps".equals(request.argv().get(1)) || "top".equals(request.argv().get(1)));
+  }
+
+  private static IoBindingDto snapshotIo(Value value) {
+    if (value == null || !value.hasMembers()) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Expected IoBindingDto object");
+    }
+    return new IoBindingDto(
+        snapshotStreamBinding(value.getMember("stdin"), "stdin"),
+        snapshotStreamBinding(value.getMember("stdout"), "stdout"),
+        snapshotStreamBinding(value.getMember("stderr"), "stderr"));
+  }
+
+  private static StreamBindingDto snapshotStreamBinding(Value value, String name) {
+    if (value == null || value.isNull() || !value.hasMembers()) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Missing stream binding: " + name);
+    }
+    Value modeVal = value.getMember("mode");
+    if (modeVal == null || !modeVal.isString()) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Missing mode on stream binding: " + name);
+    }
+    String mode = modeVal.asString();
+    Value pathVal = value.hasMember("path") ? value.getMember("path") : null;
+    String path = (pathVal == null || pathVal.isNull()) ? null : pathVal.asString();
+    Value appendVal = value.hasMember("append") ? value.getMember("append") : null;
+    boolean append = appendVal != null && !appendVal.isNull() && appendVal.asBoolean();
+    Value endVal = value.hasMember("endpointId") ? value.getMember("endpointId") : null;
+    long endpointId = (endVal == null || endVal.isNull()) ? 0L : endVal.asLong();
+    try {
+      return new StreamBindingDto(mode, path, append, endpointId);
+    } catch (IllegalArgumentException invalid) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, invalid.getMessage(), invalid);
+    }
+  }
+
+  private static Object wrapGuestBytes(byte[] snapshot) {
+    return com.oracle.truffle.espresso.runtime.staticobject.StaticObject.wrap(
+        snapshot, com.oracle.truffle.espresso.runtime.EspressoContext.get(null).getMeta());
+  }
+
+  private static byte[] unwrapGuestBytes(Value value) throws IOException {
+    var context = com.oracle.truffle.espresso.runtime.EspressoContext.get(null);
+    Object receiver = context.getEnv().asGuestValue(value);
+    if (!(receiver instanceof com.oracle.truffle.espresso.runtime.staticobject.StaticObject array)
+        || array.isForeignObject()
+        || array.getKlass() != context.getMeta()._byte_array
+        || array.length(context.getLanguage()) > MAX_IO_CHUNK) {
+      throw new IOException("Invalid pipe byte chunk");
+    }
+    return (byte[]) array.cloneWrappedArray(context.getLanguage());
   }
 }

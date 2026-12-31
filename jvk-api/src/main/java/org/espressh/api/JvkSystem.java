@@ -1,5 +1,6 @@
 package org.espressh.api;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
@@ -58,7 +59,30 @@ public abstract class JvkSystem {
     /** Returns immutable managed-process history; applications choose their display filter. */
     public abstract List<ProcessInfoDto> processList();
 
+    /** Allocates a bounded JVK pipe and returns caller-scoped read/write endpoint handles. */
+    public abstract PipeDto openPipe();
+
+    /** Reads bytes from a caller-owned pipe read endpoint, returning {@code -1} on EOF. */
+    public abstract int readIo(long readEnd, byte[] buffer, int offset, int length)
+            throws IOException;
+
+    /** Writes bytes to a caller-owned pipe write endpoint. */
+    public abstract void writeIo(long writeEnd, byte[] buffer, int offset, int length)
+            throws IOException;
+
+    /** Releases a caller-owned pipe endpoint handle (idempotent). */
+    public abstract void closeIo(long endpointId);
+
+    /** Opens a terminal foreground process group for the running foreground shell. */
+    public abstract long openForegroundGroup();
+
+    /** Stops any remaining members of the foreground group and restores shell foreground. */
+    public abstract void closeForegroundGroup(long groupId);
+
     public abstract long spawn(LaunchRequestDto request);
+
+    /** Spawns a managed JVP with explicit stream bindings and optional foreground group ({@code 0} for none). */
+    public abstract long spawn(LaunchRequestDto request, IoBindingDto io, long groupId);
 
     public abstract ProcessOutcomeDto waitOutcome(long pid);
 

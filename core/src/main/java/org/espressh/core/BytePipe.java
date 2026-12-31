@@ -6,88 +6,245 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.util.Objects;
 
-/** Bounded ordered byte channel. Closing either end wakes blocked peers. */
+/**
+ * Bounded ordered byte channel with reference-counted reader/writer handle support. Closing the
+ * last writer delivers EOF after pending buffered bytes drain; closing the last reader marks
+ * {@code readerClosed} (Broken Pipe) and wakes blocked writers immediately.
+ */
 public final class BytePipe implements AutoCloseable {
     private final byte[] bytes;
     private int head, size;
+    private int activeReaders, activeWriters;
+    private boolean refCountedReaders, refCountedWriters;
     private boolean readerClosed, writerClosed, cancelled, commandInterrupted;
+
     public BytePipe(int capacity) {
         if (capacity <= 0) throw new IllegalArgumentException("Capacity must be positive");
         bytes = new byte[capacity];
     }
+
     private void awaitChange() throws InterruptedIOException {
-        try { wait(); } catch (InterruptedException e) {
-            Thread.currentThread().interrupt(); throw new InterruptedIOException("Pipe operation interrupted");
+        try {
+            wait();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Pipe operation interrupted");
         }
     }
+
     private void readable() throws IOException {
         if (readerClosed || cancelled) throw new IOException("RESOURCE_CLOSED");
         if (commandInterrupted) throw new IOException("Command input interrupted");
     }
-    private void writable() throws IOException { if (readerClosed || writerClosed || cancelled) throw new IOException("RESOURCE_CLOSED"); }
+
+    private void readable(boolean handleClosed) throws IOException {
+        if (handleClosed) throw new IOException("RESOURCE_CLOSED");
+        readable();
+    }
+
+    private void writable() throws IOException {
+        if (readerClosed || writerClosed || cancelled) throw new IOException("RESOURCE_CLOSED");
+    }
+
     private void writable(Writer writer) throws IOException {
         writable();
         if (writer.closed) throw new IOException("RESOURCE_CLOSED");
     }
-    private synchronized int readBytes(byte[] dst, int off, int len) throws IOException {
+
+    private synchronized int readBytes(byte[] dst, int off, int len, boolean handleClosed)
+            throws IOException {
         Objects.checkFromIndexSize(off, len, dst.length);
         if (len == 0) return 0;
-        readable();
-        while (size == 0 && !writerClosed) { awaitChange(); readable(); }
+        readable(handleClosed);
+        while (size == 0 && !writerClosed) {
+            awaitChange();
+            readable(handleClosed);
+        }
         if (size == 0) return -1;
         int count = Math.min(len, size);
-        for (int i=0; i<count; i++) dst[off+i] = bytes[(head+i)%bytes.length];
-        head=(head+count)%bytes.length; size-=count; notifyAll(); return count;
+        for (int i = 0; i < count; i++) dst[off + i] = bytes[(head + i) % bytes.length];
+        head = (head + count) % bytes.length;
+        size -= count;
+        notifyAll();
+        return count;
     }
-    private synchronized void writeBytes(byte[] src, int off, int len, Writer writer) throws IOException {
-        Objects.checkFromIndexSize(off, len, src.length); writable(writer);
-        for (int i=0; i<len;) {
-            while (size == bytes.length) { awaitChange(); writable(writer); }
-            writable(writer); int count = Math.min(len-i, bytes.length-size);
-            for (int j=0; j<count; j++) bytes[(head+size+j)%bytes.length]=src[off+i+j];
-            size+=count; i+=count; notifyAll();
+
+    private synchronized void writeBytes(byte[] src, int off, int len, Writer writer)
+            throws IOException {
+        Objects.checkFromIndexSize(off, len, src.length);
+        writable(writer);
+        for (int i = 0; i < len; ) {
+            while (size == bytes.length) {
+                awaitChange();
+                writable(writer);
+            }
+            writable(writer);
+            int count = Math.min(len - i, bytes.length - size);
+            for (int j = 0; j < count; j++) bytes[(head + size + j) % bytes.length] = src[off + i + j];
+            size += count;
+            i += count;
+            notifyAll();
         }
     }
+
     private final InputStream input = new InputStream() {
-        @Override public int read() throws IOException { byte[] b = new byte[1]; return read(b,0,1)<0 ? -1 : b[0]&255; }
-        @Override public int read(byte[] b,int off,int len) throws IOException { return readBytes(b,off,len); }
-        @Override public int available() throws IOException { synchronized(BytePipe.this) { readable(); return size; } }
-        @Override public void close() { synchronized(BytePipe.this) { readerClosed=true; size=0; BytePipe.this.notifyAll(); } }
+        @Override
+        public int read() throws IOException {
+            byte[] b = new byte[1];
+            return read(b, 0, 1) < 0 ? -1 : b[0] & 255;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            return readBytes(b, off, len, false);
+        }
+
+        @Override
+        public int available() throws IOException {
+            synchronized (BytePipe.this) {
+                readable();
+                return size;
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (BytePipe.this) {
+                readerClosed = true;
+                size = 0;
+                BytePipe.this.notifyAll();
+            }
+        }
     };
-    private final class Writer extends OutputStream {
-        private final boolean root;
+
+    private final class ReaderHandle extends InputStream {
         private boolean closed;
-        Writer(boolean root) { this.root = root; }
-        Writer fork() { return new Writer(false); }
-        @Override public void write(int b) throws IOException { write(new byte[]{(byte)b}); }
-        @Override public void write(byte[] b,int off,int len) throws IOException { writeBytes(b,off,len,this); }
-        @Override public void close() {
-            synchronized(BytePipe.this) {
-                closed=true;
-                if(root) writerClosed=true;
+
+        @Override
+        public int read() throws IOException {
+            byte[] b = new byte[1];
+            return read(b, 0, 1) < 0 ? -1 : b[0] & 255;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            return readBytes(b, off, len, closed);
+        }
+
+        @Override
+        public int available() throws IOException {
+            synchronized (BytePipe.this) {
+                readable(closed);
+                return size;
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (BytePipe.this) {
+                if (closed) return;
+                closed = true;
+                activeReaders--;
+                if (activeReaders <= 0) {
+                    activeReaders = 0;
+                    readerClosed = true;
+                    size = 0;
+                }
                 BytePipe.this.notifyAll();
             }
         }
     }
-    private final OutputStream output = new Writer(true);
+
+    private final class Writer extends OutputStream {
+        private final boolean root;
+        private final boolean counted;
+        private boolean closed;
+
+        Writer(boolean root, boolean counted) {
+            this.root = root;
+            this.counted = counted;
+        }
+
+        Writer fork() {
+            return new Writer(false, false);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[] {(byte) b});
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            writeBytes(b, off, len, this);
+        }
+
+        @Override
+        public void close() {
+            synchronized (BytePipe.this) {
+                if (closed) return;
+                closed = true;
+                if (counted) {
+                    activeWriters--;
+                    if (activeWriters <= 0) {
+                        activeWriters = 0;
+                        writerClosed = true;
+                    }
+                } else if (root) {
+                    writerClosed = true;
+                }
+                BytePipe.this.notifyAll();
+            }
+        }
+    }
+
+    private final OutputStream output = new Writer(true, false);
+
+    /** Acquires an independent reference-counted reader handle for this pipe. */
+    public synchronized InputStream acquireReader() throws IOException {
+        if (readerClosed || cancelled) throw new IOException("RESOURCE_CLOSED");
+        refCountedReaders = true;
+        activeReaders++;
+        return new ReaderHandle();
+    }
+
+    /** Acquires an independent reference-counted writer handle for this pipe. */
+    public synchronized OutputStream acquireWriter() throws IOException {
+        if (readerClosed || writerClosed || cancelled) throw new IOException("RESOURCE_CLOSED");
+        refCountedWriters = true;
+        activeWriters++;
+        return new Writer(false, true);
+    }
+
     /** A child can cancel its blocked inherited write without closing the shared writer. */
     static OutputStream borrowWriter(OutputStream stream) {
         return stream instanceof BytePipe.Writer writer ? writer.fork() : null;
     }
+
     static void closeBorrowedWriter(OutputStream stream) {
-        if (stream instanceof BytePipe.Writer writer && !writer.root) writer.close();
+        if (stream instanceof BytePipe.Writer writer && !writer.root && !writer.counted) {
+            writer.close();
+        }
     }
+
     synchronized void discardPending() throws IOException {
         writable();
         head = 0;
         size = 0;
         notifyAll();
     }
+
     /** Out-of-band, invocation-scoped wakeup; never interrupts a Host thread or closes the channel. */
     synchronized void interruptCommandRead() throws IOException {
-        writable();commandInterrupted=true;notifyAll();
+        writable();
+        commandInterrupted = true;
+        notifyAll();
     }
-    synchronized void clearCommandInterrupt() { commandInterrupted=false; }
+
+    synchronized void clearCommandInterrupt() {
+        commandInterrupted = false;
+    }
+
     synchronized boolean consumeIfNext(byte expected) throws IOException {
         readable();
         if (size == 0 || bytes[head] != expected) return false;
@@ -96,7 +253,37 @@ public final class BytePipe implements AutoCloseable {
         notifyAll();
         return true;
     }
-    public InputStream input() { return input; }
-    public OutputStream output() { return output; }
-    @Override public synchronized void close() { cancelled=true; size=0; notifyAll(); }
+
+    public synchronized boolean readerClosed() {
+        return readerClosed;
+    }
+
+    public synchronized boolean writerClosed() {
+        return writerClosed;
+    }
+
+    public synchronized boolean cancelled() {
+        return cancelled;
+    }
+
+    public InputStream input() {
+        if (refCountedReaders) {
+            throw new IllegalStateException("Pipe uses reference-counted reader handles");
+        }
+        return input;
+    }
+
+    public OutputStream output() {
+        if (refCountedWriters) {
+            throw new IllegalStateException("Pipe uses reference-counted writer handles");
+        }
+        return output;
+    }
+
+    @Override
+    public synchronized void close() {
+        cancelled = true;
+        size = 0;
+        notifyAll();
+    }
 }

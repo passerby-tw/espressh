@@ -8,10 +8,17 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import org.espressh.api.IoBindingDto;
 import org.espressh.api.JvkSystem;
+import org.espressh.api.PipeDto;
+import org.espressh.api.ProcessOutcomeDto;
+import org.espressh.api.StreamBindingDto;
 
-/** Managed shell: parsing and shell-local state stay here; execution goes through sys. */
+/** Managed shell: parsing, pipeline assembly, and shell-local state stay here; execution goes through sys. */
 public final class Esh {
   private Esh() {}
 
@@ -46,7 +53,12 @@ public final class Esh {
         String text = read.trim();
         if (text.isEmpty()) continue;
         try {
-          var command = resolver.resolve(text, state);
+          var resolved = resolver.resolveLine(text, state);
+          if (!resolved.pipeline().isEmpty()) {
+            executePipeline(sys, resolved.pipeline(), err);
+            continue;
+          }
+          var command = resolved.single();
           if (command.launch() == null) {
             if (command.builtin().isEmpty()) continue;
             if (command.builtin().equals("exit")) {
@@ -88,7 +100,9 @@ public final class Esh {
             }
           } else {
             var request = command.launch();
-            if (ctx.hostMode() && command.explicitRuntime() && command.isLifecycleTarget()) {
+            if (ctx.hostMode()
+                && command.explicitRuntime()
+                && (command.isLifecycleTarget() || CommandResolver.packagedShell(request, state))) {
               throw new ShellException(
                   ShellException.CONFIG_ERROR,
                   "CONFIG_ERROR: Explicit runat is not supported for lifecycle target in HostRuntime mode");
@@ -102,10 +116,7 @@ public final class Esh {
               long pid = sys.spawn(request);
               var result = sys.waitOutcome(pid);
               if (result.state().equals("FAILED")) {
-                String error = result.error();
-                String message = result.message();
-                err.println("COMMAND_FAILED: " + error + (message.isBlank() ? "" : ": " + message));
-                err.flush();
+                reportOutcomeFailure(result, err);
               }
             }
           }
@@ -124,6 +135,94 @@ public final class Esh {
         editor.close();
       }
     }
+  }
+
+  private static void executePipeline(
+      JvkSystem sys, List<CommandResolver.PipelineStage> stages, PrintStream err) {
+    int n = stages.size();
+    long groupId = sys.openForegroundGroup();
+    Set<Long> openParentEnds = new LinkedHashSet<>();
+    List<Long> spawnedPids = new ArrayList<>(n);
+    try {
+      try {
+        PipeDto[] pipes = new PipeDto[n - 1];
+        for (int i = 0; i < n - 1; i++) {
+          PipeDto pipe = sys.openPipe();
+          pipes[i] = pipe;
+          openParentEnds.add(pipe.readEnd());
+          openParentEnds.add(pipe.writeEnd());
+        }
+        for (int i = 0; i < n; i++) {
+          var stage = stages.get(i);
+          StreamBindingDto stdin =
+              (i == 0)
+                  ? StreamBindingDto.inherit()
+                  : StreamBindingDto.pipe(pipes[i - 1].readEnd());
+          StreamBindingDto stdout =
+              (i < n - 1)
+                  ? StreamBindingDto.pipe(pipes[i].writeEnd())
+                  : (stage.stdoutPath() != null
+                      ? StreamBindingDto.file(stage.stdoutPath(), stage.stdoutAppend())
+                      : StreamBindingDto.inherit());
+          StreamBindingDto stderr =
+              (i < n - 1 && stage.pipeStderr())
+                  ? StreamBindingDto.pipe(pipes[i].writeEnd())
+                  : (stage.stderrPath() != null
+                      ? StreamBindingDto.file(stage.stderrPath(), stage.stderrAppend())
+                      : StreamBindingDto.inherit());
+          long pid = sys.spawn(stage.request(), new IoBindingDto(stdin, stdout, stderr), groupId);
+          spawnedPids.add(pid);
+          if (i > 0) {
+            long readEnd = pipes[i - 1].readEnd();
+            if (openParentEnds.remove(readEnd)) {
+              sys.closeIo(readEnd);
+            }
+          }
+          if (i < n - 1) {
+            long writeEnd = pipes[i].writeEnd();
+            if (openParentEnds.remove(writeEnd)) {
+              sys.closeIo(writeEnd);
+            }
+          }
+        }
+      } finally {
+        for (long endId : List.copyOf(openParentEnds)) {
+          openParentEnds.remove(endId);
+          try {
+            sys.closeIo(endId);
+          } catch (RuntimeException ignored) {
+          }
+        }
+      }
+
+      ProcessOutcomeDto[] outcomes = new ProcessOutcomeDto[spawnedPids.size()];
+      for (int i = 0; i < spawnedPids.size(); i++) {
+        outcomes[i] = sys.waitOutcome(spawnedPids.get(i));
+      }
+      ProcessOutcomeDto failureToReport = null;
+      if (outcomes.length > 0 && "FAILED".equals(outcomes[outcomes.length - 1].state())) {
+        failureToReport = outcomes[outcomes.length - 1];
+      } else {
+        for (int i = 0; i < outcomes.length - 1; i++) {
+          if ("FAILED".equals(outcomes[i].state())) {
+            failureToReport = outcomes[i];
+            break;
+          }
+        }
+      }
+      if (failureToReport != null) {
+        reportOutcomeFailure(failureToReport, err);
+      }
+    } finally {
+      sys.closeForegroundGroup(groupId);
+    }
+  }
+
+  private static void reportOutcomeFailure(ProcessOutcomeDto result, PrintStream err) {
+    String error = result.error();
+    String message = result.message();
+    err.println("COMMAND_FAILED: " + error + (message.isBlank() ? "" : ": " + message));
+    err.flush();
   }
 
   private static void systemConfig(String name, ShellState state) throws IOException {

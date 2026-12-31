@@ -32,6 +32,7 @@ public final class Cat {
     int status = 0;
     for (String file : files) {
       CommandScope.check();
+      if (out.checkError()) break;
       try {
         if (file.equals("-")) copy(CommandScope.input(in), out);
         else
@@ -60,6 +61,7 @@ public final class Cat {
       CommandScope.check();
       if (length == -1) return;
       out.write(buffer, 0, length);
+      if (out.checkError()) return;
       CommandScope.check();
     }
   }

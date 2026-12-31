@@ -16,6 +16,9 @@ public record ProcessIo(InputStream in, OutputStream out, OutputStream err) impl
     public static ProcessIo borrowed(InputStream in, OutputStream out, OutputStream err) {
         return new ProcessIo(new NonClosingBorrowedInput(in), shield(out), shield(err));
     }
+    public static OutputStream borrowOutput(OutputStream out) {
+        return shield(Objects.requireNonNull(out));
+    }
     private static final class NonClosingBorrowedInput extends FilterInputStream implements OptionalLfSource {
         NonClosingBorrowedInput(InputStream in) {
             super(in);

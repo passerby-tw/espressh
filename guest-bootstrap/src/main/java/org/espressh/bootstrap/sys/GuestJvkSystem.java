@@ -1,11 +1,17 @@
 package org.espressh.bootstrap.sys;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import org.espressh.api.IoBindingDto;
 import org.espressh.api.JvkSystem;
 import org.espressh.api.LaunchRequestDto;
+import org.espressh.api.PipeDto;
 import org.espressh.api.ProcessInfoDto;
 import org.espressh.api.ProcessOutcomeDto;
 import org.espressh.api.RuntimeInfoDto;
@@ -15,6 +21,7 @@ import org.espressh.api.TerminalStateDto;
 
 /** Guest-local binding and value conversion; Host sys remains the sole authority. */
 public final class GuestJvkSystem extends JvkSystem {
+    private static final int MAX_IO_CHUNK = 65536;
     private final Object sys;
     private final Method invoke, read, arraySize, element, asLong, asInt, asString, asBoolean, isNull;
 
@@ -107,8 +114,79 @@ public final class GuestJvkSystem extends JvkSystem {
     }
 
     @Override
+    public PipeDto openPipe() {
+        Object result = call("openPipe");
+        return new PipeDto(number(member(result, "readEnd")), number(member(result, "writeEnd")));
+    }
+
+    @Override
+    public int readIo(long readEnd, byte[] buffer, int offset, int length) throws IOException {
+        Objects.checkFromIndexSize(offset, length, buffer.length);
+        if (length == 0) return 0;
+        int requested = Math.min(length, MAX_IO_CHUNK);
+        try {
+            byte[] chunk = (byte[]) call("readIo", readEnd, requested);
+            if (chunk.length > requested) {
+                throw new IOException("Invalid pipe read size");
+            }
+            if (chunk.length == 0) {
+                return -1;
+            }
+            System.arraycopy(chunk, 0, buffer, offset, chunk.length);
+            return chunk.length;
+        } catch (UncheckedIOException wrapped) {
+            throw wrapped.getCause() != null ? wrapped.getCause() : new IOException(wrapped);
+        } catch (RuntimeException failure) {
+            throw new IOException(failure.getMessage(), failure);
+        }
+    }
+
+    @Override
+    public void writeIo(long writeEnd, byte[] buffer, int offset, int length) throws IOException {
+        Objects.checkFromIndexSize(offset, length, buffer.length);
+        try {
+            if (length == 0) {
+                call("writeIo", writeEnd, new byte[0]);
+                return;
+            }
+            for (int done = 0; done < length; ) {
+                int count = Math.min(length - done, MAX_IO_CHUNK);
+                byte[] chunk = Arrays.copyOfRange(buffer, offset + done, offset + done + count);
+                call("writeIo", writeEnd, chunk);
+                done += count;
+            }
+        } catch (UncheckedIOException wrapped) {
+            throw wrapped.getCause() != null ? wrapped.getCause() : new IOException(wrapped);
+        } catch (RuntimeException failure) {
+            throw new IOException(failure.getMessage(), failure);
+        }
+    }
+
+    @Override
+    public void closeIo(long endpointId) {
+        call("closeIo", endpointId);
+    }
+
+    @Override
+    public long openForegroundGroup() {
+        return number(call("openForegroundGroup"));
+    }
+
+    @Override
+    public void closeForegroundGroup(long groupId) {
+        call("closeForegroundGroup", groupId);
+    }
+
+    @Override
     public long spawn(LaunchRequestDto request) {
         return number(call("spawn", request));
+    }
+
+    @Override
+    public long spawn(LaunchRequestDto request, IoBindingDto io, long groupId) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(io, "io");
+        return number(call("spawn", request, io, groupId));
     }
 
     @Override

@@ -19,6 +19,7 @@ public final class JVK implements AutoCloseable {
   private final Map<Long, Long> terminalOwners = new ConcurrentHashMap<>();
   private final Map<Long, VirtualTerminalService.CloseIntent> terminalCloses =
       new ConcurrentHashMap<>();
+  private final Map<Long, Runnable> foregroundGroupInterrupts = new ConcurrentHashMap<>();
   private final ExecutorService controls =
       Executors.newCachedThreadPool(
           r -> {
@@ -524,8 +525,28 @@ public final class JVK implements AutoCloseable {
         processes, provider, runtimes::forLaunch, terminals, terminal, caller, allowed).forTerminals(this);
   }
 
+  void registerGroupInterrupt(long anchorPid, Runnable action) {
+    foregroundGroupInterrupts.put(anchorPid, action);
+  }
+
+  void unregisterGroupInterrupt(long anchorPid, Runnable action) {
+    foregroundGroupInterrupts.remove(anchorPid, action);
+  }
+
+  void dispatchControl(Runnable action) {
+    try {
+      controls.execute(action);
+    } catch (RejectedExecutionException ignored) {
+      /* Shutdown already closed control executor. */
+    }
+  }
+
   private Runnable captureInterrupt(long pid) {
     // Called under VTS: only concurrent-map/volatile identity reads, never ProcessTable or Guest code.
+    Runnable groupInterrupt = foregroundGroupInterrupts.get(pid);
+    if (groupInterrupt != null) {
+      return () -> dispatchControl(groupInterrupt);
+    }
     var execution = executions.get(pid);
     if (execution == null) return () -> {};
     boolean shell = execution.shellCaller();

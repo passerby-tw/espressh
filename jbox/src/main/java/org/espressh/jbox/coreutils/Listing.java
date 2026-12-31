@@ -80,6 +80,7 @@ public final class Listing {
           CommandScope.check();
           try {
             out.println(detailed ? longLine(entry) : entry.path().getFileName().toString());
+            if (out.checkError()) return status;
           } catch (IOException failure) {
             CommandScope.check();
             diagnose(err, entry.path().toString(), failure);

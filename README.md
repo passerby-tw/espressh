@@ -247,9 +247,19 @@ Unread input stays in the terminal queue when the foreground changes. Each `esh`
 | `exit` | Leave the current shell |
 | `shutdown` | Request coordinated shutdown of Espressh and all managed programs |
 
-### Background execution and output redirection
+### Pipelines, background execution, and output redirection
 
-Run an application in the background with `&`:
+Connect two or more commands into a foreground pipeline with `|` (stdout to next stage's stdin) or `|&` (both stdout and stderr to next stage's stdin):
+
+```text
+esh> ls -l | grep "\.jar" | wc -l
+esh> cat app.log | sort | uniq -c > summary.txt
+esh> java -cp out App |& head -n 20
+```
+
+JVK provides caller-scoped bounded 64 KiB `BytePipe` handles (`openPipe`, `IoBindingDto`, and terminal foreground groups) while `esh` assembles pipelines in userland. Pipelines work identically in `HostRuntime` and Guest modes, including mixed Host↔Guest pipelines (`HostRuntime` built-ins stay on Host with zero Espresso initialization when all stages are built-ins). Shell builtins, terminal lifecycle targets (`init`, `esh`, `shutdown`), interactive `top` (use `top -b -n 1`), non-final stdout redirection (`>`), and background pipelines (`| ... &`) are rejected with `CONFIG_ERROR`.
+
+Run a single application in the background with `&`:
 
 ```text
 esh> java -jar /path/to/application.jar &
@@ -284,7 +294,7 @@ Enter `Y` or press Enter to coordinate shutdown of all JVPs and exit Espressh. E
 - Espressh uses EspressoLibs in no-native mode. Some Java native APIs are not yet supported, and guests cannot create host processes.
 - The verified configuration above covers the command-line runtime. The version-gated AWT, Unix identity, Console TTY, and selected file operation adapters require their original Espresso 25.4.4.1.1 and Guest JDK 25.0.4.1.1 combination.
 - There is no host shell or native command fallback. `esh` does not implement Bash compatibility.
-- Pipes, stdin redirection, `2>&1`, `jobs` / `fg` / `bg`, `kill -9`, and arbitrary JVM options are unsupported.
+- Stdin redirection (`<`), `2>&1`, background pipelines (`| ... &`), `jobs` / `fg` / `bg`, `kill -9`, and arbitrary JVM options are unsupported.
 - JVPs share the host JVM's heap and GC. Per-JVP CPU and memory usage is currently unavailable. Espressh does not provide hard resource isolation or a security sandbox for untrusted code.
 - Compatibility with other platforms and JDK combinations has not been fully verified.
 
