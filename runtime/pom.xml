@@ -25,6 +25,13 @@
       <version>${project.version}</version>
     </dependency>
     <dependency>
+      <groupId>org.espressh</groupId>
+      <artifactId>espressh-jbox</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
       <groupId>org.graalvm.polyglot</groupId>
       <artifactId>polyglot</artifactId>
       <version>${graalvm.version}</version>
