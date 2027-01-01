@@ -383,32 +383,48 @@ public abstract class AppletContractTest {
   }
 
   @Test
-  void zeroThreadAndSortTempLeakAcrossAllCoreutils(@TempDir Path temp) throws Exception {
-    Path tmpDir = Path.of(System.getProperty("java.io.tmpdir"));
-    Set<String> sortTmpBefore = listSortTempEntries(tmpDir);
+  void sortCleansUpSpillOnCompletion(@TempDir Path temp) throws Exception {
+    checkSortSpill(temp, false);
+  }
+
+  @Test
+  void sortCleansUpSpillOnCancellation(@TempDir Path temp) throws Exception {
+    checkSortSpill(temp, true);
+  }
+
+  private void checkSortSpill(Path temp, boolean cancel) throws Exception {
+    // Exceed the 200,000-record run limit. The last record must sort ahead of the first run.
+    String rows = "z\n".repeat(200_001);
+    Files.writeString(temp.resolve("unsorted.txt"), rows + "a\n");
+    Set<String> before = listSortTempEntries(Set.of());
+    AtomicBoolean interrupted = new AtomicBoolean();
+    AtomicBoolean observedRun = new AtomicBoolean();
+    // sort reads operands in order. At the final "-" the first run is closed but still needed.
+    InputStream checkpoint = new InputStream() {
+      @Override
+      public int read() throws IOException {
+        Set<String> created = listSortTempEntries(before);
+        assertTrue(created.stream().anyMatch(name -> name.startsWith("jbox-sort-run-")),
+            "No new sort run on disk at the stdin checkpoint");
+        observedRun.set(true);
+        interrupted.set(cancel);
+        return -1;
+      }
+    };
+    TestFsContext ctx = new TestFsContext(temp, Map.of(), checkpoint, interrupted);
     int threadsBefore = Thread.activeCount();
-
-    // Generate enough lines to exercise Sort cleanup cleanly
-    StringBuilder sb = new StringBuilder(120_000);
-    for (int i = 2000; i >= 1; i--) {
-      sb.append(String.format("line-%05d-payload-0123456789%n", i));
+    int rc = invokeApplet("sort", new String[] {"-o", "sorted.txt", "unsorted.txt", "-"}, ctx);
+    assertTrue(observedRun.get(), "sort never reached the spill checkpoint");
+    assertEquals(cancel ? 130 : 0, rc, ctx::errText);
+    ctx.assertBorrowedStreamsOpen("external sort");
+    Set<String> leaked = listSortTempEntries(before);
+    assertTrue(leaked.isEmpty(), () -> "Sort leaked temporary files: " + leaked);
+    Path output = temp.resolve("sorted.txt");
+    if (cancel) {
+      assertTrue(Files.notExists(output), "Cancelled before merge, output must not be created");
+    } else {
+      assertEquals("a\n" + rows, Files.readString(output));
     }
-    Path unsorted = temp.resolve("unsorted.txt");
-    Files.writeString(unsorted, sb.toString(), StandardCharsets.UTF_8);
-
-    TestFsContext sortCtx =
-        new TestFsContext(temp, Map.of(), InputStream.nullInputStream(), new AtomicBoolean(false));
-    assertEquals(0, invokeApplet("sort", new String[] {"-o", "sorted.txt", "unsorted.txt"}, sortCtx));
-    sortCtx.assertBorrowedStreamsOpen("sort zero-leak");
-    assertTrue(
-        Files.readString(temp.resolve("sorted.txt"), StandardCharsets.UTF_8)
-            .startsWith("line-00001-payload"));
-
-    Set<String> sortTmpAfter = listSortTempEntries(tmpDir);
-    assertEquals(
-        sortTmpBefore,
-        sortTmpAfter,
-        "Sort must clean up all temporary spill directories/files on completion");
     assertFalse(CommandScope.hasThreadLocalBinding());
     // Allow minor JVM/JUnit fluctuation, but zero new non-daemon worker threads spawned by coreutils.
     assertTrue(
@@ -420,11 +436,12 @@ public abstract class AppletContractTest {
             + ")");
   }
 
-  private static Set<String> listSortTempEntries(Path tmpDir) throws IOException {
-    try (var stream = Files.list(tmpDir)) {
+  private static Set<String> listSortTempEntries(Set<String> exclude) throws IOException {
+    try (var stream = Files.list(Path.of(System.getProperty("java.io.tmpdir")))) {
       return stream
           .map(p -> p.getFileName().toString())
-          .filter(name -> name.startsWith("espressh-sort-"))
+          .filter(name -> name.startsWith("jbox-sort-run-") || name.startsWith("jbox-sort-merge-"))
+          .filter(name -> !exclude.contains(name))
           .collect(java.util.stream.Collectors.toSet());
     }
   }

@@ -68,7 +68,7 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
-          <argLine>-da:com.oracle.truffle.espresso...</argLine>
+          <argLine>-da:com.oracle.truffle.espresso... "-Djava.io.tmpdir=${project.build.directory}"</argLine>
         </configuration>
       </plugin>
       <plugin>

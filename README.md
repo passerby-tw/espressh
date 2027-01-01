@@ -1,6 +1,6 @@
 # Espressh
 
-A shell for Espresso. [Run multiple Java applications in a single JVM](https://bgplayground.blogspot.com/2026/11/run-multiple-java-applications-in.html).
+A shell for Espresso. Background articles: [Run multiple Java applications in a single JVM](https://bgplayground.blogspot.com/2026/11/run-multiple-java-applications-in.html) and [HostRuntime: A Bilateral Contract for Running Java Programs in One JVM](https://bgplayground.blogspot.com/2026/12/hostruntime-bilateral-contract-for.html).
 
 <p align="left">
   <img src="https://github.com/user-attachments/assets/8e19fe51-0822-4998-9f1a-f164b174db4a"
@@ -106,6 +106,8 @@ java -Despressh.hostruntime=true -jar runtime/target/espressh.jar jbox:esh
 3. The selected boot artifact matches the running `espressh.jar` (external `--boot` JARs run on the Guest path).
 
 After boot, user applications and explicit `runat` commands run in Espresso Guest JVPs; explicit `runat` targeting lifecycle entries (`esh`, `init`, `shutdown`) in `HostRuntime` mode is rejected with `CONFIG_ERROR`.
+
+Built-in `org.espressh.jbox.coreutils` utilities follow a pure-JDK bilateral contract defined in `org.espressh.jbox.spi` (`IoContext`, `FsContext`, and `Applet`), with zero `jvk-api` or third-party dependencies (`java.base` only). `jbox.spi` and `jbox.coreutils` can be compiled and embedded standalone on JDK 17+, and are checked by both the Ring 0 static bytecode gate (`Ring0StaticValidationTest`) and the shared `AppletContractTest` TCK.
 
 In `HostRuntime` mode, `esh` selects a `LineEditor` at boot through `LineEditorProvider`:
 
@@ -294,7 +296,7 @@ Enter `Y` or press Enter to coordinate shutdown of all JVPs and exit Espressh. E
 ## Current limitations
 
 - Espressh uses EspressoLibs in no-native mode. Some Java native APIs are not yet supported, and guests cannot create host processes.
-- The verified configuration above covers the command-line runtime. The version-gated AWT, Unix identity, Console TTY, and selected file operation adapters require their original Espresso 25.4.4.1.1 and Guest JDK 25.0.4.1.1 combination.
+- The verified configuration above covers the command-line runtime (including the Console TTY and file operation adapters aligned with Espresso `25.6.5.1` / Guest JDK `25.0.5.1`). The version-gated AWT and Unix identity adapters still require their original Espresso `25.4.4.1.1` and Guest JDK `25.0.4.1.1` combination.
 - There is no host shell or native command fallback. `esh` does not implement Bash compatibility.
 - Stdin redirection (`<`), `2>&1`, background pipelines (`| ... &`), `jobs` / `fg` / `bg`, `kill -9`, and arbitrary JVM options are unsupported.
 - JVPs share the host JVM's heap and GC. Per-JVP CPU and memory usage is currently unavailable. Espressh does not provide hard resource isolation or a security sandbox for untrusted code.
@@ -307,7 +309,7 @@ Enter `Y` or press Enter to coordinate shutdown of all JVPs and exit Espressh. E
 | [jvk-api](jvk-api/) | Public Java API and VTS interfaces for applications |
 | [core](core/) | Processes, VTS, runtime policy, and lifecycle management |
 | [guest-bootstrap](guest-bootstrap/) | Guest API provider, IO, and AWT adapters |
-| [jbox](jbox/) | Zero-dependency `init`, `esh`, `LineEditor` SPI, `jbox.coreutils`, and isolated `jbox.guest` adapter |
+| [jbox](jbox/) | Zero-dependency `jbox.spi` (`IoContext`, `FsContext`, `Applet`), `jbox.coreutils`, shared `AppletContractTest` TCK, `init`, `esh`, `LineEditor` SPI, and isolated `jbox.guest` adapter |
 | [jvk-mod-jline](jvk-mod-jline/) | Optional pure-Java JLine `LineEditorProvider` module deployed in `lib/` |
 | [runtime](runtime/) | Host entry point, `HostRuntime`, Espresso integration, and `espressh.jar` + `lib/` packaging |
 
