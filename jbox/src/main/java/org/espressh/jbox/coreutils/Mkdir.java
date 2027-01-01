@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.FileAlreadyExistsException;
@@ -10,8 +13,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Pure Java NIO {@code mkdir} utility. Relative operands resolve against explicit {@code cwd}. */
-public final class Mkdir {
-  private Mkdir() {}
+public final class Mkdir implements Applet<FsContext> {
+  public Mkdir() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, err));
+  }
 
   public static int run(Path cwd, String[] args, PrintStream err) {
     boolean parents = false;

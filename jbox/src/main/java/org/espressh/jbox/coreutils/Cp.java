@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -20,8 +23,13 @@ import java.util.stream.Stream;
  * ChannelInputStream.transferTo} native probes in EspressoLibs) with cooperative interruption and
  * graceful POSIX metadata preservation when {@code -p} is requested.
  */
-public final class Cp {
-  private Cp() {}
+public final class Cp implements Applet<FsContext> {
+  public Cp() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, err));
+  }
 
   public static int run(Path cwd, String[] args, PrintStream err) {
     boolean recursive = false;

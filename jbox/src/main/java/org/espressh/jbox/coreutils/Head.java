@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -13,8 +16,13 @@ import java.util.List;
  * and exits immediately once the requested line or byte count is reached—never buffering full
  * lines even when a single line exceeds 64 MB.
  */
-public final class Head {
-  private Head() {}
+public final class Head implements Applet<FsContext> {
+  public Head() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   public static int run(
       Path cwd, String[] args, InputStream in, PrintStream out, PrintStream err) {

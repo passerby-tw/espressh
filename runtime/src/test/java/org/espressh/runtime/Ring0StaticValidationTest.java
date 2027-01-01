@@ -108,7 +108,8 @@ class Ring0StaticValidationTest {
     seeds.add("org/espressh/runtime/HostRuntime");
     seeds.add("org/espressh/jbox/JBoxHost");
     for (String name : index.keySet()) {
-      if (name.startsWith("org/espressh/jbox/coreutils/")
+      if (name.startsWith("org/espressh/jbox/spi/")
+          || name.startsWith("org/espressh/jbox/coreutils/")
           || name.startsWith("org/espressh/jline/")
           || name.startsWith("org/espressh/runtime/HostRuntime$")) {
         seeds.add(name);
@@ -211,14 +212,22 @@ class Ring0StaticValidationTest {
         }
       }
 
-      // 5. Internal package boundary: jbox.coreutils must not depend on JvkSystem or jbox shell.
+      // 5. Internal package boundary: jbox.spi is pure JDK only; jbox.coreutils may only depend on JDK + jbox.spi.
+      if (clsName.startsWith("org/espressh/jbox/spi/")) {
+        for (String ref : cls.referencedClasses()) {
+          if (!ref.startsWith("java/") && !ref.startsWith("org/espressh/jbox/spi/")) {
+            violations.add(clsName + " in jbox.spi must depend only on standard JDK and jbox.spi: " + ref);
+          }
+        }
+      }
       if (clsName.startsWith("org/espressh/jbox/coreutils/")) {
         for (String ref : cls.referencedClasses()) {
-          if (ref.startsWith("org/espressh/api/")) {
+          if (ref.startsWith("org/espressh/api/") || ref.startsWith("org/espressh/vts/")) {
             violations.add(clsName + " in coreutils must not depend on jvk-api: " + ref);
           }
           if (ref.startsWith("org/espressh/jbox/")
-              && !ref.startsWith("org/espressh/jbox/coreutils/")) {
+              && !ref.startsWith("org/espressh/jbox/coreutils/")
+              && !ref.startsWith("org/espressh/jbox/spi/")) {
             violations.add(clsName + " in coreutils must not depend on jbox shell class: " + ref);
           }
         }

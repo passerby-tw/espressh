@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.espressh.api.JvkSystem;
+import org.espressh.jbox.coreutils.CommandScope;
+import org.espressh.jbox.spi.FsContext;
 
 /**
  * Explicit per-execution environment for JBox entry points and applets. Holds zero JVM global
@@ -24,7 +26,7 @@ public record JBoxContext(
     PrintStream out,
     PrintStream err,
     boolean hostMode,
-    LineEditor lineEditor) {
+    LineEditor lineEditor) implements FsContext {
   public JBoxContext(
       JvkSystem sys,
       Path cwd,
@@ -63,5 +65,16 @@ public record JBoxContext(
     Objects.requireNonNull(in);
     Objects.requireNonNull(out);
     Objects.requireNonNull(err);
+  }
+
+  @Override
+  public Path resolve(String path) {
+    return cwd.resolve(Objects.requireNonNull(path));
+  }
+
+  @Override
+  public boolean isInterrupted() {
+    CommandScope scope = CommandScope.current();
+    return scope != null ? scope.isCancelled() : Thread.currentThread().isInterrupted();
   }
 }

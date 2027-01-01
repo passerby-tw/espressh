@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -18,8 +21,13 @@ import java.util.List;
  * with cross-filesystem copy+delete fallback and refuses moving {@code .}, {@code ..}, {@code /},
  * or a directory into itself.
  */
-public final class Mv {
-  private Mv() {}
+public final class Mv implements Applet<FsContext> {
+  public Mv() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, err));
+  }
 
   public static int run(Path cwd, String[] args, PrintStream err) {
     boolean noClobber = false;

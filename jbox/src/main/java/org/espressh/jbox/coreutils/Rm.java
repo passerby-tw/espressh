@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -15,8 +18,13 @@ import java.util.stream.Stream;
  * Pure Java NIO {@code rm} utility. Never follows symbolic links when removing directory trees and
  * refuses {@code .}, {@code ..}, and {@code /}.
  */
-public final class Rm {
-  private Rm() {}
+public final class Rm implements Applet<FsContext> {
+  public Rm() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, err));
+  }
 
   public static int run(Path cwd, String[] args, PrintStream err) {
     boolean force = false;

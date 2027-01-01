@@ -7,10 +7,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
 
 /** Pure Java NIO cat utility. Never accesses JVM global streams or JvkSystem. */
-public final class Cat {
-  private Cat() {}
+public final class Cat implements Applet<FsContext> {
+  public Cat() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   public static int run(
       Path cwd, String[] args, InputStream in, PrintStream out, PrintStream err) {

@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -21,10 +24,15 @@ import java.util.Locale;
  * predictably with exit status {@code 1} and a diagnostic on {@code stderr} rather than {@link
  * OutOfMemoryError} or silent truncation.
  */
-public final class Uniq {
+public final class Uniq implements Applet<FsContext> {
   static final int MAX_LINE_CHARS = 8 * 1024 * 1024;
 
-  private Uniq() {}
+  public Uniq() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   public static int run(
       Path cwd, String[] args, InputStream in, PrintStream out, PrintStream err) {

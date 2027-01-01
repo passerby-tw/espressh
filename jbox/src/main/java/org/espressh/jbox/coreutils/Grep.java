@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -42,10 +45,15 @@ import java.util.stream.Stream;
  *       </ul>
  * </ul>
  */
-public final class Grep {
+public final class Grep implements Applet<FsContext> {
   static final int IN_MEMORY_LINE_CHARS = 262_144;
 
-  private Grep() {}
+  public Grep() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   private static final class Options {
     boolean fixedStrings;

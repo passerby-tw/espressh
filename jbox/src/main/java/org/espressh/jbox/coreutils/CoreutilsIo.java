@@ -1,7 +1,10 @@
 package org.espressh.jbox.coreutils;
 
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharsetDecoder;
@@ -13,6 +16,9 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import org.espressh.jbox.spi.FsContext;
+import org.espressh.jbox.spi.IoContext;
 
 /**
  * Shared Ring 0 / Ring 3 I/O and path helpers for {@code org.espressh.jbox.coreutils}. Contains no
@@ -35,6 +41,68 @@ final class CoreutilsIo {
   interface LineConsumer {
     /** Return {@code false} to stop reading early. */
     boolean accept(String line, boolean hadNewline) throws IOException;
+  }
+
+  @FunctionalInterface
+  interface AppletBody {
+    int invoke(PrintStream out, PrintStream err) throws InterruptedException;
+  }
+
+  /**
+   * Adapts a pure-JDK {@link IoContext} to non-closing UTF-8 {@link PrintStream}s and per-call
+   * cooperative cancellation without closing borrowed host streams.
+   */
+  static int runWithContext(IoContext ctx, AppletBody body) throws InterruptedException {
+    Objects.requireNonNull(ctx, "ctx");
+    PrintStream out = asPrintStream(ctx.out());
+    PrintStream err = asPrintStream(ctx.err());
+    try (var scope = CommandScope.enterIfAbsent(ctx::isInterrupted)) {
+      try {
+        CommandScope.check();
+        int code = body.invoke(out, err);
+        return CommandScope.current() != null && CommandScope.current().isCancelled() ? 130 : code;
+      } catch (CommandScope.Interrupted interrupted) {
+        return 130;
+      }
+    } finally {
+      out.flush();
+      err.flush();
+    }
+  }
+
+  private static PrintStream asPrintStream(OutputStream stream) {
+    Objects.requireNonNull(stream, "stream");
+    if (stream instanceof PrintStream ps) {
+      return ps;
+    }
+    OutputStream nonClosing =
+        new FilterOutputStream(stream) {
+          @Override
+          public void write(byte[] b, int off, int len) throws IOException {
+            out.write(b, off, len);
+          }
+
+          @Override
+          public void close() throws IOException {
+            flush();
+          }
+        };
+    return new PrintStream(nonClosing, false, StandardCharsets.UTF_8);
+  }
+
+  static Path resolveOperand(FsContext ctx, String operand) throws IOException {
+    Objects.requireNonNull(ctx, "ctx");
+    if (operand == null || operand.isEmpty()) {
+      throw new NoSuchFileException("");
+    }
+    if (operand.indexOf('\0') >= 0) {
+      throw new IOException("Invalid path containing NUL byte");
+    }
+    try {
+      return ctx.resolve(operand);
+    } catch (InvalidPathException invalid) {
+      throw new IOException(invalid.getMessage(), invalid);
+    }
   }
 
   /**

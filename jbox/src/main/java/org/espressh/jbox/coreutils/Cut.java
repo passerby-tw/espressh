@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -21,14 +24,19 @@ import java.util.List;
  * observed (or immediately from byte 0 when field 1 is selected without {@code -s}), spilling only
  * an undecided first field exceeding 256 KB to a temporary file deleted on exit.
  */
-public final class Cut {
+public final class Cut implements Applet<FsContext> {
   private static final int FIELD1_SPILL_CHARS = 262_144;
   private static final int MODE_NONE = 0;
   private static final int MODE_BYTES = 1;
   private static final int MODE_CHARS = 2;
   private static final int MODE_FIELDS = 3;
 
-  private Cut() {}
+  public Cut() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   private record Interval(long start, long end) {}
 

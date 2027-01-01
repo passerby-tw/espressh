@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -18,13 +21,18 @@ import java.util.Comparator;
 import java.util.Set;
 
 /** Pure Java NIO directory listing utility. Relative operands resolve against explicit cwd. */
-public final class Listing {
+public final class Listing implements Applet<FsContext> {
   private static final DateTimeFormatter TIMESTAMP_FORMAT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
   private record Entry(Path path, BasicFileAttributes basic) {}
 
-  private Listing() {}
+  public Listing() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, out, err));
+  }
 
   public static int run(Path cwd, String[] args, PrintStream out, PrintStream err) {
     boolean detailed = false, time = false, options = true;

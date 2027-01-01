@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.IoContext;
+
 import java.io.PrintStream;
 
 /**
@@ -8,10 +11,15 @@ import java.io.PrintStream;
  * CommandScope} in bounded slices and translates thread interruption to {@link
  * CommandScope.Interrupted} (exit code {@code 130}).
  */
-public final class Sleep {
+public final class Sleep implements Applet<IoContext> {
   private static final long SLICE_NANOS = 50_000_000L; // 50 ms cooperative slice
 
-  private Sleep() {}
+  public Sleep() {}
+
+  @Override
+  public int run(String[] args, IoContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(args, err));
+  }
 
   public static int run(String[] args, PrintStream err) {
     boolean options = true;

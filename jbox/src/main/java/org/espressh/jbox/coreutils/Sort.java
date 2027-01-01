@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
@@ -37,7 +40,7 @@ import java.util.PriorityQueue;
  *       merge 32-way.
  * </ul>
  */
-public final class Sort {
+public final class Sort implements Applet<FsContext> {
   static final int MAX_LINE_CHARS = 8 * 1024 * 1024;
   static final int MAX_RUN_RECORDS = 200_000;
   static final long MAX_RUN_BYTES = 12L * 1024 * 1024;
@@ -46,7 +49,12 @@ public final class Sort {
   static final int MAX_OPEN_MERGE_RUNS = 32;
   static final int MAX_TOTAL_RUNS = 512;
 
-  private Sort() {}
+  public Sort() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   private record RunMeta(Path file, int maxLineChars) {}
 

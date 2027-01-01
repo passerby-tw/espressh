@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,10 +22,15 @@ import java.util.List;
  * single lines into memory). For non-seekable streams ({@code stdin}), buffers up to 16 MB in RAM
  * and spills larger streams to a temporary file deleted on exit.
  */
-public final class Tail {
+public final class Tail implements Applet<FsContext> {
   private static final int STREAM_SPILL_THRESHOLD = 4 * 1024 * 1024;
 
-  private Tail() {}
+  public Tail() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   private record CountSpec(long count, boolean fromStart) {}
 

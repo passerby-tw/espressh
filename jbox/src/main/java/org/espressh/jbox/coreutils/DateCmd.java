@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -16,7 +19,7 @@ import java.util.Locale;
  * {@code -Iseconds} (ISO-8601), {@code -r <file>} (file modification timestamp), {@code -d
  * @<epochSeconds>}, and {@code +FORMAT} directives.
  */
-public final class DateCmd {
+public final class DateCmd implements Applet<FsContext> {
   private static final DateTimeFormatter DEFAULT_FORMAT =
       DateTimeFormatter.ofPattern("EEE MMM ppd HH:mm:ss zzz yyyy", Locale.ROOT);
   private static final DateTimeFormatter ISO_DATE_FORMAT =
@@ -24,7 +27,12 @@ public final class DateCmd {
   private static final DateTimeFormatter ISO_SECONDS_FORMAT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT);
 
-  private DateCmd() {}
+  public DateCmd() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, out, err));
+  }
 
   public static int run(Path cwd, String[] args, PrintStream out, PrintStream err) {
     boolean utc = false;

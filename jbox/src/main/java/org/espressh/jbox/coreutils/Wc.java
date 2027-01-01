@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -17,8 +20,13 @@ import java.util.List;
  * multi-gigabyte files and arbitrarily long lines without newlines, preserving UTF-8 characters and
  * word transitions across chunk boundaries.
  */
-public final class Wc {
-  private Wc() {}
+public final class Wc implements Applet<FsContext> {
+  public Wc() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, ctx.in(), out, err));
+  }
 
   private record Counts(long lines, long words, long chars, long bytes) {
     Counts add(Counts other) {

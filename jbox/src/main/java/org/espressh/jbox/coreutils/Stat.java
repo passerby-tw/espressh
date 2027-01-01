@@ -1,5 +1,8 @@
 package org.espressh.jbox.coreutils;
 
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
+
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -23,11 +26,16 @@ import java.util.Set;
  * filesystem, degrading gracefully to {@code ?} when unavailable (e.g., non-POSIX platforms or
  * EspressoLibs {@code TruffleFileSystem}).
  */
-public final class Stat {
+public final class Stat implements Applet<FsContext> {
   private static final DateTimeFormatter TIME_FORMAT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss xxx", Locale.ROOT);
 
-  private Stat() {}
+  public Stat() {}
+
+  @Override
+  public int run(String[] args, FsContext ctx) throws InterruptedException {
+    return CoreutilsIo.runWithContext(ctx, (out, err) -> run(ctx.cwd(), args, out, err));
+  }
 
   private record Metadata(
       String operand,
