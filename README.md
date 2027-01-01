@@ -32,9 +32,9 @@ The build and runtime have been verified with:
 | Component | Environment |
 | --- | --- |
 | Operating system | Linux x86_64 |
-| Host JDK | GraalVM Community 25.5.5.0.3 (JDK 25.0.5.0.3) |
+| Host JDK | GraalVM Community 25.6.5.1 (JDK 25.0.5.1) |
 | Maven | 3.8.7 |
-| Maven SDK (Espresso, Truffle, and Polyglot) | 25.5.5.0.3 |
+| Maven SDK (Espresso, Truffle, and Polyglot) | 25.6.5.1 |
 
 Use a complete JDK and check which Java installation Maven uses:
 
