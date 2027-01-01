@@ -27,7 +27,7 @@ public final class Esh {
     var out = ctx.out();
     var err = ctx.err();
     String homeValue = ctx.env().get("HOME");
-    Path home = (homeValue == null || homeValue.isBlank()) ? ctx.cwd() : Path.of(homeValue);
+    Path home = (homeValue == null || homeValue.isBlank()) ? ctx.cwd() : ctx.resolve(homeValue);
     var state =
         new ShellState(
             ctx.cwd(), home, ctx.env(), ctx.classpath(), ctx.distribution(), ctx.runtimeId());

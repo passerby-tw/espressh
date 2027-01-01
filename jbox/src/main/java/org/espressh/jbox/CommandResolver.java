@@ -111,9 +111,9 @@ final class CommandResolver {
                 command.explicitRuntime()
                     ? splitExplicitTarget(command)
                     : command.launch();
-            String outPath = stage.stdout() != null ? redirectPath(stage.stdout(), cleanLaunch.cwd) : null;
+            String outPath = stage.stdout() != null ? redirectPath(stage.stdout(), shell.cwd()) : null;
             boolean outAppend = stage.stdout() != null && stage.stdout().append();
-            String errPath = stage.stderr() != null ? redirectPath(stage.stderr(), cleanLaunch.cwd) : null;
+            String errPath = stage.stderr() != null ? redirectPath(stage.stderr(), shell.cwd()) : null;
             boolean errAppend = stage.stderr() != null && stage.stderr().append();
             resolvedStages.add(
                 new PipelineStage(cleanLaunch, outPath, outAppend, errPath, errAppend, stage.pipeStderr()));
@@ -129,9 +129,9 @@ final class CommandResolver {
             if (launch == null) throw unavailable("Builtin output redirection is not supported");
             launch = new LaunchRequestDto(
                 launch.runtimeId, launch.argv, launch.cwd, launch.environmentKeys, launch.environmentValues,
-                launch.classpath, redirectPath(invocation.stdout(), launch.cwd),
+                launch.classpath, redirectPath(invocation.stdout(), shell.cwd()),
                 invocation.stdout() != null && invocation.stdout().append(),
-                redirectPath(invocation.stderr(), launch.cwd),
+                redirectPath(invocation.stderr(), shell.cwd()),
                 invocation.stderr() != null && invocation.stderr().append());
         }
         var resolved = new Command(command.builtin(), launch, command.words(), background, command.explicitRuntime());
@@ -219,7 +219,7 @@ final class CommandResolver {
         }
         if (index + 1 >= launch.argv.length || !launch.argv[index].equals("-jar")) return false;
         try {
-            Path jar = Path.of(launch.cwd).resolve(launch.argv[index + 1]);
+            Path jar = shell.cwd().resolve(launch.argv[index + 1]);
             boolean current = false;
             for (Path entry : shell.classpath()) {
                 if (java.nio.file.Files.isSameFile(jar, entry)) { current = true; break; }
@@ -347,9 +347,9 @@ final class CommandResolver {
             explicitRuntime || javaHome != null);
     }
 
-    private static String redirectPath(ShellWords.Redirection redirection, String cwd) {
+    private static String redirectPath(ShellWords.Redirection redirection, Path cwd) {
         if (redirection == null) return null;
-        try { return Path.of(cwd).resolve(redirection.path()).normalize().toString(); }
+        try { return cwd.resolve(redirection.path()).normalize().toString(); }
         catch (java.nio.file.InvalidPathException invalid) { throw config("Invalid redirection path: " + invalid.getReason()); }
     }
 

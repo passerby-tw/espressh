@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,7 +18,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+import org.espressh.jbox.coreutils.CoreutilsRegistry;
+import org.espressh.jbox.spi.Applet;
+import org.espressh.jbox.spi.FsContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * M1 §2.2 Ring 0 Static Bytecode Validation Layer.
@@ -75,18 +82,61 @@ class Ring0StaticValidationTest {
           "J",
           "Z");
 
+  private static final Set<String> FORBIDDEN_NETWORK_CLASSES =
+      Set.of(
+          "java/net/NetworkInterface",
+          "java/net/InetAddress",
+          "java/net/Socket",
+          "java/net/ServerSocket",
+          "java/net/DatagramSocket",
+          "java/net/MulticastSocket",
+          "java/net/URLConnection",
+          "java/net/HttpURLConnection",
+          "java/nio/channels/SocketChannel",
+          "java/nio/channels/ServerSocketChannel",
+          "java/nio/channels/DatagramChannel");
+
+  private static final Set<String> SHELL_AND_LIFECYCLE_TARGETS =
+      Set.of("init", "esh", "shutdown", "true", "false", "echo", "pwd", "ps", "top");
+
+  private static final Set<String> FORBIDDEN_NET_TARGETS =
+      Set.of("ifconfig", "ping", "nc", "netstat", "curl", "wget");
+
   @Test
   void ring0ClosureObeysAllStaticRedLinesAndPackageBoundaries() throws Exception {
     Path runtimeRoot = Path.of("").toAbsolutePath();
     Path repoRoot =
         Files.exists(runtimeRoot.resolve("jbox")) ? runtimeRoot : runtimeRoot.getParent();
+    Path apiClasses = repoRoot.resolve("jvk-api/target/classes");
+    Path coreClasses = repoRoot.resolve("core/target/classes");
     Path jboxClasses = repoRoot.resolve("jbox/target/classes");
     Path jlineClasses = repoRoot.resolve("jvk-mod-jline/target/classes");
     Path runtimeClasses = repoRoot.resolve("runtime/target/classes");
 
+    assertTrue(Files.isDirectory(apiClasses), "Missing jvk-api classes: " + apiClasses);
+    assertTrue(Files.isDirectory(coreClasses), "Missing core classes: " + coreClasses);
     assertTrue(Files.isDirectory(jboxClasses), "Missing jbox classes: " + jboxClasses);
     assertTrue(Files.isDirectory(jlineClasses), "Missing jvk-mod-jline classes: " + jlineClasses);
     assertTrue(Files.isDirectory(runtimeClasses), "Missing runtime classes: " + runtimeClasses);
+
+    // Microkernel purity (§6.2): jvk-api and core must contain zero jbox.spi / Applet / HostRuntime types.
+    Map<String, ParsedClass> kernelIndex = new LinkedHashMap<>();
+    indexDirectory(apiClasses, kernelIndex);
+    indexDirectory(coreClasses, kernelIndex);
+    for (var entry : kernelIndex.entrySet()) {
+      String clsName = entry.getKey();
+      assertFalse(
+          clsName.contains("IoContext")
+              || clsName.contains("FsContext")
+              || clsName.contains("Applet")
+              || clsName.contains("HostRuntime"),
+          "Microkernel class must not define Ring 0 applet contract type: " + clsName);
+      for (String ref : entry.getValue().referencedClasses()) {
+        assertFalse(
+            ref.startsWith("org/espressh/jbox/") || ref.equals("org/espressh/runtime/HostRuntime"),
+            "Microkernel class " + clsName + " must not reference " + ref);
+      }
+    }
 
     Map<String, ParsedClass> index = new LinkedHashMap<>();
     indexDirectory(jboxClasses, index);
@@ -101,9 +151,28 @@ class Ring0StaticValidationTest {
         index.containsKey("org/espressh/runtime/HostPosix"),
         "M2 must completely remove HostPosix");
 
-    // Seed Ring 0 roots: HostRuntime, JBoxHost, all jbox.coreutils.*, all jline.*.
-    Deque<String> queue = new ArrayDeque<>();
-    Set<String> ring0Closure = new LinkedHashSet<>();
+    // HostRuntime whitelist integrity (§4.1): every non-shell target must map to a real Applet
+    // implementation, and zero jbox.net targets may appear in the whitelist.
+    Set<String> allowed = HostRuntime.allowedTargets();
+    for (String target : allowed) {
+      assertFalse(
+          FORBIDDEN_NET_TARGETS.contains(target),
+          "HostRuntime whitelist must never include network target: " + target);
+      if (!SHELL_AND_LIFECYCLE_TARGETS.contains(target)) {
+        assertTrue(
+            CoreutilsRegistry.names().contains(target),
+            "HostRuntime whitelist target must be registered in CoreutilsRegistry: " + target);
+        Applet<FsContext> applet = CoreutilsRegistry.find(target);
+        assertNotNull(applet, "Missing Applet implementation for whitelist target: " + target);
+      }
+    }
+    for (String coreutil : CoreutilsRegistry.names()) {
+      assertTrue(
+          allowed.contains(coreutil),
+          "CoreutilsRegistry target missing from HostRuntime whitelist: " + coreutil);
+    }
+
+    // Seed Ring 0 roots: HostRuntime, JBoxHost, all jbox.spi.*, all jbox.coreutils.*, all jline.*.
     List<String> seeds = new ArrayList<>();
     seeds.add("org/espressh/runtime/HostRuntime");
     seeds.add("org/espressh/jbox/JBoxHost");
@@ -117,25 +186,9 @@ class Ring0StaticValidationTest {
     }
     for (String seed : seeds) {
       assertTrue(index.containsKey(seed), "Missing Ring 0 seed class: " + seed);
-      if (ring0Closure.add(seed)) queue.add(seed);
     }
 
-    // Expand transitive closure across jbox, jline, and HostRuntime helper classes.
-    while (!queue.isEmpty()) {
-      String current = queue.removeFirst();
-      ParsedClass parsed = index.get(current);
-      assertNotNull(parsed, "Unindexed class: " + current);
-      for (String ref : parsed.referencedClasses()) {
-        if ((ref.startsWith("org/espressh/jbox/")
-                || ref.startsWith("org/espressh/jline/")
-                || ref.startsWith("org/espressh/runtime/HostRuntime"))
-            && index.containsKey(ref)
-            && ring0Closure.add(ref)) {
-          queue.add(ref);
-        }
-      }
-    }
-
+    Set<String> ring0Closure = computeRing0Closure(index, seeds);
     assertTrue(
         ring0Closure.contains("org/espressh/jbox/Esh"),
         "Closure must reach Esh from HostRuntime/JBoxHost");
@@ -146,19 +199,290 @@ class Ring0StaticValidationTest {
         ring0Closure.contains("org/espressh/jbox/coreutils/Listing"),
         "Closure must reach coreutils/Listing");
 
-    List<String> violations = new ArrayList<>();
+    List<String> violations = analyzeRing0Closure(index, ring0Closure);
 
+    // Ensure NO class anywhere in jbox or runtime references org.jline.* directly.
+    for (var entry : index.entrySet()) {
+      String clsName = entry.getKey();
+      if (clsName.startsWith("org/espressh/jline/")) continue;
+      for (String ref : entry.getValue().referencedClasses()) {
+        if (ref.startsWith("org/jline/")) {
+          violations.add(clsName + " directly references org.jline.*: " + ref);
+        }
+      }
+    }
+
+    // 6. Verify jbox and runtime do not bundle jvk-mod-jline service registration.
+    assertFalse(
+        Files.exists(
+            jboxClasses.resolve("META-INF/services/org.espressh.jbox.LineEditorProvider")),
+        "jbox must not bundle optional LineEditorProvider registration");
+    assertFalse(
+        Files.exists(
+            runtimeClasses.resolve("META-INF/services/org.espressh.jbox.LineEditorProvider")),
+        "runtime must not bundle optional LineEditorProvider registration");
+    assertTrue(
+        Files.isRegularFile(
+            jlineClasses.resolve("META-INF/services/org.espressh.jbox.LineEditorProvider")),
+        "jvk-mod-jline must provide LineEditorProvider registration");
+
+    assertEquals(
+        List.of(),
+        violations,
+        () -> "Ring 0 static validation violations:\n" + String.join("\n", violations));
+  }
+
+  /**
+   * Phase 2 negative Build Gate verification (§5): compiles deliberately violating classes into a
+   * temporary directory and confirms every §4.1 rule triggers a hard violation.
+   */
+  @Test
+  void negativeViolationSamplesAreRejectedByBuildGate(@TempDir Path temp) throws Exception {
+    Path runtimeRoot = Path.of("").toAbsolutePath();
+    Path repoRoot =
+        Files.exists(runtimeRoot.resolve("jbox")) ? runtimeRoot : runtimeRoot.getParent();
+    String cp =
+        repoRoot.resolve("jvk-api/target/classes")
+            + java.io.File.pathSeparator
+            + repoRoot.resolve("jbox/target/classes");
+
+    // 1. Global System.out access
+    assertViolationTriggered(
+        temp,
+        "case1",
+        cp,
+        "org/espressh/jbox/coreutils/BadSystemOut.java",
+        "org/espressh/jbox/coreutils/BadSystemOut",
+        """
+        package org.espressh.jbox.coreutils;
+        public final class BadSystemOut {
+          public static void ping() { System.out.println("leak"); }
+        }
+        """,
+        "System.out");
+
+    // 2. Host process escape (ProcessBuilder)
+    assertViolationTriggered(
+        temp,
+        "case2",
+        cp,
+        "org/espressh/jbox/coreutils/BadProcessBuilder.java",
+        "org/espressh/jbox/coreutils/BadProcessBuilder",
+        """
+        package org.espressh.jbox.coreutils;
+        public final class BadProcessBuilder {
+          public static Object spawn() { return new ProcessBuilder("ls"); }
+        }
+        """,
+        "ProcessBuilder");
+
+    // 3. Implicit working directory (Path.of / new File)
+    assertViolationTriggered(
+        temp,
+        "case3",
+        cp,
+        "org/espressh/jbox/coreutils/BadImplicitPath.java",
+        "org/espressh/jbox/coreutils/BadImplicitPath",
+        """
+        package org.espressh.jbox.coreutils;
+        import java.nio.file.Path;
+        public final class BadImplicitPath {
+          public static Path readRel() { return Path.of("relative.txt"); }
+        }
+        """,
+        "Path.of");
+
+    // 4. Mutable static field
+    assertViolationTriggered(
+        temp,
+        "case4",
+        cp,
+        "org/espressh/jbox/coreutils/BadStaticState.java",
+        "org/espressh/jbox/coreutils/BadStaticState",
+        """
+        package org.espressh.jbox.coreutils;
+        import java.util.HashMap;
+        import java.util.Map;
+        public final class BadStaticState {
+          private static final Map<String, String> LEAK = new HashMap<>();
+          public static int size() { return LEAK.size(); }
+        }
+        """,
+        "mutable type");
+
+    // 5. Direct network access (java.net.Socket)
+    assertViolationTriggered(
+        temp,
+        "case5",
+        cp,
+        "org/espressh/jbox/coreutils/BadNetwork.java",
+        "org/espressh/jbox/coreutils/BadNetwork",
+        """
+        package org.espressh.jbox.coreutils;
+        import java.net.InetAddress;
+        public final class BadNetwork {
+          public static Object lookup() throws Exception { return InetAddress.getLoopbackAddress(); }
+        }
+        """,
+        "forbidden network class");
+
+    // 6. jbox.spi reverse dependency on jbox.coreutils
+    assertViolationTriggered(
+        temp,
+        "case6",
+        cp,
+        "org/espressh/jbox/spi/BadSpiReverseDep.java",
+        "org/espressh/jbox/spi/BadSpiReverseDep",
+        """
+        package org.espressh.jbox.spi;
+        import org.espressh.jbox.coreutils.Cat;
+        public final class BadSpiReverseDep {
+          public static Object ref() { return new Cat(); }
+        }
+        """,
+        "jbox.spi must depend only on standard JDK");
+
+    // 7. jbox.coreutils depending on jvk-api
+    assertViolationTriggered(
+        temp,
+        "case7",
+        cp,
+        "org/espressh/jbox/coreutils/BadJvkDep.java",
+        "org/espressh/jbox/coreutils/BadJvkDep",
+        """
+        package org.espressh.jbox.coreutils;
+        import org.espressh.api.JvkSystem;
+        public final class BadJvkDep {
+          public static Object grab(JvkSystem sys) { return sys; }
+        }
+        """,
+        "must not depend on jvk-api");
+
+    // 8. HostRuntime referencing org.espressh.jbox.net.*
+    Path case8Src = temp.resolve("case8/src");
+    Path case8Out = temp.resolve("case8/out");
+    Files.createDirectories(case8Src.resolve("org/espressh/jbox/net"));
+    Files.createDirectories(case8Src.resolve("org/espressh/runtime"));
+    Files.createDirectories(case8Out);
+    Path netFile = case8Src.resolve("org/espressh/jbox/net/FakePing.java");
+    Path hrFile = case8Src.resolve("org/espressh/runtime/HostRuntimeFake.java");
+    Files.writeString(
+        netFile,
+        "package org.espressh.jbox.net; public final class FakePing {}",
+        java.nio.charset.StandardCharsets.UTF_8);
+    Files.writeString(
+        hrFile,
+        """
+        package org.espressh.runtime;
+        import org.espressh.jbox.net.FakePing;
+        public final class HostRuntimeFake {
+          public static Object leak() { return new FakePing(); }
+        }
+        """,
+        java.nio.charset.StandardCharsets.UTF_8);
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertEquals(
+        0,
+        compiler.run(
+            null, null, null, "--release", "17", "-d", case8Out.toString(),
+            netFile.toString(), hrFile.toString()));
+    Map<String, ParsedClass> case8Index = new LinkedHashMap<>();
+    indexDirectory(case8Out, case8Index);
+    List<String> case8Violations =
+        analyzeRing0Closure(case8Index, Set.of("org/espressh/runtime/HostRuntimeFake"));
+    assertTrue(
+        case8Violations.stream().anyMatch(v -> v.contains("org/espressh/jbox/net/")),
+        "Expected jbox.net whitelist violation, got: " + case8Violations);
+  }
+
+  private static void assertViolationTriggered(
+      Path temp,
+      String caseName,
+      String classpath,
+      String relSourcePath,
+      String internalClassName,
+      String source,
+      String expectedMessageFragment)
+      throws Exception {
+    Path srcFile = temp.resolve(caseName + "/src/" + relSourcePath);
+    Path outDir = temp.resolve(caseName + "/out");
+    Files.createDirectories(srcFile.getParent());
+    Files.createDirectories(outDir);
+    Files.writeString(srcFile, source, java.nio.charset.StandardCharsets.UTF_8);
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertNotNull(compiler, "JDK JavaCompiler required for negative Build Gate tests");
+    int rc =
+        compiler.run(
+            null,
+            null,
+            null,
+            "--release",
+            "17",
+            "-cp",
+            classpath,
+            "-d",
+            outDir.toString(),
+            srcFile.toString());
+    assertEquals(0, rc, "Negative sample must compile: " + caseName);
+    Map<String, ParsedClass> sampleIndex = new LinkedHashMap<>();
+    indexDirectory(outDir, sampleIndex);
+    List<String> violations = analyzeRing0Closure(sampleIndex, Set.of(internalClassName));
+    assertTrue(
+        violations.stream().anyMatch(v -> v.contains(expectedMessageFragment)),
+        () ->
+            "Case "
+                + caseName
+                + " expected violation containing ["
+                + expectedMessageFragment
+                + "], got: "
+                + violations);
+  }
+
+  private static Set<String> computeRing0Closure(
+      Map<String, ParsedClass> index, Collection<String> seeds) {
+    Deque<String> queue = new ArrayDeque<>();
+    Set<String> closure = new LinkedHashSet<>();
+    for (String seed : seeds) {
+      if (closure.add(seed)) queue.add(seed);
+    }
+    while (!queue.isEmpty()) {
+      String current = queue.removeFirst();
+      ParsedClass parsed = index.get(current);
+      if (parsed == null) continue;
+      for (String ref : parsed.referencedClasses()) {
+        if ((ref.startsWith("org/espressh/jbox/")
+                || ref.startsWith("org/espressh/jline/")
+                || ref.startsWith("org/espressh/runtime/HostRuntime"))
+            && index.containsKey(ref)
+            && closure.add(ref)) {
+          queue.add(ref);
+        }
+      }
+    }
+    return closure;
+  }
+
+  private static List<String> analyzeRing0Closure(
+      Map<String, ParsedClass> index, Set<String> ring0Closure) {
+    List<String> violations = new ArrayList<>();
     for (String clsName : ring0Closure) {
       ParsedClass cls = index.get(clsName);
+      if (cls == null) continue;
 
-      // 1. No Guest adapter or JBox Guest facade reference.
+      // 1. No Guest adapter, JBox Guest facade, jbox.net, ProcessBuilder, URLClassLoader, or direct network APIs.
       for (String ref : cls.referencedClasses()) {
         if (ref.startsWith("org/espressh/jbox/guest/") || ref.equals("org/espressh/jbox/JBox")) {
           violations.add(clsName + " references Guest entry class " + ref);
         }
+        if (ref.startsWith("org/espressh/jbox/net/")) {
+          violations.add(clsName + " references Ring 3 network package " + ref);
+        }
         if (ref.equals("java/lang/ProcessBuilder")
             || ref.equals("java/net/URLClassLoader")) {
           violations.add(clsName + " references forbidden class " + ref);
+        }
+        if (FORBIDDEN_NETWORK_CLASSES.contains(ref) || ref.startsWith("java/net/http/")) {
+          violations.add(clsName + " references forbidden network class " + ref);
         }
       }
 
@@ -170,7 +494,7 @@ class Ring0StaticValidationTest {
         }
       }
 
-      // 3. No System.exit / setProperty / getProperty / getenv / Runtime.exec / Class.forName.
+      // 3. No System.exit / setProperty / getProperty / getenv / Runtime.exec / Class.forName / implicit Path.of / new File.
       for (MemberRef m : cls.methodRefs()) {
         if (m.owner().equals("java/lang/System") && FORBIDDEN_SYSTEM_METHODS.contains(m.name())) {
           violations.add(clsName + " calls forbidden System." + m.name() + m.descriptor());
@@ -187,6 +511,17 @@ class Ring0StaticValidationTest {
         }
         if (m.owner().equals("org/espressh/api/JvkSystem") && m.name().equals("current")) {
           violations.add(clsName + " calls Guest-only JvkSystem.current()");
+        }
+        if (clsName.startsWith("org/espressh/jbox/")) {
+          if (m.owner().equals("java/nio/file/Path") && m.name().equals("of")) {
+            violations.add(clsName + " calls implicit-cwd Path.of" + m.descriptor());
+          }
+          if (m.owner().equals("java/nio/file/Paths") && m.name().equals("get")) {
+            violations.add(clsName + " calls implicit-cwd Paths.get" + m.descriptor());
+          }
+          if (m.owner().equals("java/io/File") && m.name().equals("<init>")) {
+            violations.add(clsName + " calls implicit-cwd new File" + m.descriptor());
+          }
         }
       }
 
@@ -216,7 +551,8 @@ class Ring0StaticValidationTest {
       if (clsName.startsWith("org/espressh/jbox/spi/")) {
         for (String ref : cls.referencedClasses()) {
           if (!ref.startsWith("java/") && !ref.startsWith("org/espressh/jbox/spi/")) {
-            violations.add(clsName + " in jbox.spi must depend only on standard JDK and jbox.spi: " + ref);
+            violations.add(
+                clsName + " in jbox.spi must depend only on standard JDK and jbox.spi: " + ref);
           }
         }
       }
@@ -242,33 +578,7 @@ class Ring0StaticValidationTest {
         }
       }
     }
-
-    // Ensure NO class anywhere in jbox or runtime references org.jline.* directly.
-    for (var entry : index.entrySet()) {
-      String clsName = entry.getKey();
-      if (clsName.startsWith("org/espressh/jline/")) continue;
-      for (String ref : entry.getValue().referencedClasses()) {
-        if (ref.startsWith("org/jline/")) {
-          violations.add(clsName + " directly references org.jline.*: " + ref);
-        }
-      }
-    }
-
-    // 6. Verify jbox and runtime do not bundle jvk-mod-jline service registration.
-    assertFalse(
-        Files.exists(
-            jboxClasses.resolve("META-INF/services/org.espressh.jbox.LineEditorProvider")),
-        "jbox must not bundle optional LineEditorProvider registration");
-    assertFalse(
-        Files.exists(
-            runtimeClasses.resolve("META-INF/services/org.espressh.jbox.LineEditorProvider")),
-        "runtime must not bundle optional LineEditorProvider registration");
-    assertTrue(
-        Files.isRegularFile(
-            jlineClasses.resolve("META-INF/services/org.espressh.jbox.LineEditorProvider")),
-        "jvk-mod-jline must provide LineEditorProvider registration");
-
-    assertEquals(List.of(), violations, () -> "Ring 0 static validation violations:\n" + String.join("\n", violations));
+    return violations;
   }
 
   private static void indexDirectory(Path root, Map<String, ParsedClass> out) throws IOException {

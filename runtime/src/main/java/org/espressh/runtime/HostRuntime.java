@@ -38,6 +38,10 @@ final class HostRuntime {
 
   private HostRuntime() {}
 
+  static Set<String> allowedTargets() {
+    return ALLOWED_TARGETS;
+  }
+
   static boolean isBuiltInJboxBoot(String entryClass, String target) {
     return JBOX_CLASS.equals(entryClass) && ("init".equals(target) || "esh".equals(target));
   }
