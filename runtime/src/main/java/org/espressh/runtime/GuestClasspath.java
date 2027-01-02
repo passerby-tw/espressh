@@ -68,6 +68,7 @@ final class GuestClasspath implements AutoCloseable {
                 || name.startsWith("META-INF/etc/")
                 || name.equals("META-INF/MANIFEST.MF")
                 || name.equals("META-INF/services/org.espressh.api.JvkSystem")
+                || name.equals("META-INF/services/org.espressh.jbox.FrontendLauncher")
                 || name.equals("META-INF/services/org.espressh.vts.TerminalProvider");
     }
 

@@ -1,9 +1,8 @@
 package org.espressh.jbox;
 
 /**
- * Shell-only Host callback for requesting an optional terminal frontend ({@code awterm} or {@code
- * xterm}) from JVK's Host infrastructure layer. Never exposed to Ring 0 applets or general Guest
- * JVPs.
+ * Internal shell service for requesting an optional terminal frontend. The Host injects a
+ * callback and Guest esh discovers a provider. JVK authorizes each request against the caller.
  */
 @FunctionalInterface
 public interface FrontendLauncher {

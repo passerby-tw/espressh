@@ -7,9 +7,11 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.ServiceLoader;
 import org.espressh.api.JvkSystem;
 import org.espressh.jbox.CommandClasspath;
 import org.espressh.jbox.Esh;
+import org.espressh.jbox.FrontendLauncher;
 import org.espressh.jbox.Init;
 import org.espressh.jbox.JBoxContext;
 import org.espressh.jbox.JBoxHost;
@@ -31,7 +33,7 @@ public final class GuestJBox {
       return;
     }
     if (args[0].equals("init")) {
-      Init.run(Arrays.copyOfRange(args, 1, args.length), guestContext());
+      Init.run(Arrays.copyOfRange(args, 1, args.length), guestContext(null));
       return;
     }
     if (args[0].equals("shutdown")) {
@@ -76,6 +78,14 @@ public final class GuestJBox {
   }
 
   public static JBoxContext guestContext() {
+    var launcher =
+        ServiceLoader.load(FrontendLauncher.class, FrontendLauncher.class.getClassLoader())
+            .findFirst()
+            .orElse(null);
+    return guestContext(launcher);
+  }
+
+  private static JBoxContext guestContext(FrontendLauncher launcher) {
     Map<String, String> env = new LinkedHashMap<>(System.getenv());
     String home = System.getProperty("user.home");
     if ((!env.containsKey("HOME") || env.get("HOME").isBlank()) && home != null && !home.isBlank()) {
@@ -96,26 +106,7 @@ public final class GuestJBox {
         System.err,
         false,
         null,
-        guestFrontendLauncher(sys));
-  }
-
-  private static org.espressh.jbox.FrontendLauncher guestFrontendLauncher(JvkSystem sys) {
-    if (!"org.espressh.bootstrap.sys.GuestJvkSystem".equals(sys.getClass().getName())) {
-      return null;
-    }
-    return frontendId -> {
-      try {
-        var method = sys.getClass().getMethod("openFrontend", String.class);
-        return (String) method.invoke(sys, frontendId);
-      } catch (java.lang.reflect.InvocationTargetException invoked) {
-        Throwable cause = invoked.getCause();
-        if (cause instanceof RuntimeException runtime) throw runtime;
-        throw new IllegalStateException(
-            cause == null ? "Failed to open frontend" : cause.getMessage(), cause);
-      } catch (ReflectiveOperationException unavailable) {
-        throw new IllegalStateException("Frontend launcher is unavailable", unavailable);
-      }
-    };
+        launcher);
   }
 
   private static int runApplet(Path cwd, String[] args) {

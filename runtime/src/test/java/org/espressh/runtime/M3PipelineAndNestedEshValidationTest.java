@@ -659,12 +659,20 @@ class M3PipelineAndNestedEshValidationTest {
             false,
             null)) {
       long timeout = Duration.ofSeconds(120).toNanos();
+      var opened = new java.util.concurrent.CopyOnWriteArrayList<String>();
+      guestKernel.setFrontendOpener(
+          id -> {
+            opened.add(id);
+            return "guest-opened-" + id;
+          });
       var initExec = guestKernel.startInit(guestInit);
       var vt = awaitInitialTerminal(guestKernel, initExec, guestOut, timeout);
 
       String guestScript =
           String.join(
                   "\n",
+                  "awterm",
+                  "xterm",
                   "cat fruits.txt | sort | uniq -c > guest_uniq.txt",
                   "cat fruits.txt | grep apple | wc -l > guest_apple_count.txt",
                   "echo GUEST_ESH_DONE > guest_done.txt")
@@ -673,6 +681,12 @@ class M3PipelineAndNestedEshValidationTest {
           .terminals()
           .input(vt.terminal().frontendId(), guestScript.getBytes(StandardCharsets.UTF_8));
       waitForFileContent(guestWork.resolve("guest_done.txt"), "GUEST_ESH_DONE", timeout);
+
+      // Exercise service discovery from the projected Guest JAR, including the return path to esh.
+      assertEquals(List.of("awterm", "xterm"), opened, guestErr.toString(StandardCharsets.UTF_8));
+      String replies = guestOut.toString(StandardCharsets.UTF_8);
+      assertTrue(replies.contains("guest-opened-awterm"), replies);
+      assertTrue(replies.contains("guest-opened-xterm"), replies);
 
       String guestUniq =
           Files.readString(guestWork.resolve("guest_uniq.txt"), StandardCharsets.UTF_8);

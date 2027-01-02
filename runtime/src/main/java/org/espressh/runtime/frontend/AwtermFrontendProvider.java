@@ -33,7 +33,7 @@ import org.espressh.core.VirtualTerminalService;
  *
  * <ul>
  *   <li>Zero Maven compile/runtime dependency on {@code AWTerm}; discovers {@code
- *       AWTerm/awterm.jar} and {@code AWTerm/api/jvk-api.jar} at runtime.
+ *       share/awterm/awterm.jar} and {@code share/awterm/api/jvk-api.jar} at runtime.
  *   <li>Binds {@code 127.0.0.1:0}, delivers a 32-byte one-time token strictly via dedicated child
  *       {@code stdin} (never argv, env, or logs), atomically consumes the token and closes the
  *       listener upon {@code HELLO}.
