@@ -83,8 +83,9 @@ public final class GuestJBox {
     }
     String distProp = System.getProperty("espressh.distribution");
     Path distribution = (distProp == null || distProp.isBlank()) ? null : Path.of(distProp);
+    JvkSystem sys = JvkSystem.current();
     return new JBoxContext(
-        JvkSystem.current(),
+        sys,
         Path.of(System.getProperty("user.dir")),
         env,
         CommandClasspath.parse(System.getProperty("java.class.path"), true),
@@ -94,7 +95,27 @@ public final class GuestJBox {
         System.out,
         System.err,
         false,
-        null);
+        null,
+        guestFrontendLauncher(sys));
+  }
+
+  private static org.espressh.jbox.FrontendLauncher guestFrontendLauncher(JvkSystem sys) {
+    if (!"org.espressh.bootstrap.sys.GuestJvkSystem".equals(sys.getClass().getName())) {
+      return null;
+    }
+    return frontendId -> {
+      try {
+        var method = sys.getClass().getMethod("openFrontend", String.class);
+        return (String) method.invoke(sys, frontendId);
+      } catch (java.lang.reflect.InvocationTargetException invoked) {
+        Throwable cause = invoked.getCause();
+        if (cause instanceof RuntimeException runtime) throw runtime;
+        throw new IllegalStateException(
+            cause == null ? "Failed to open frontend" : cause.getMessage(), cause);
+      } catch (ReflectiveOperationException unavailable) {
+        throw new IllegalStateException("Frontend launcher is unavailable", unavailable);
+      }
+    };
   }
 
   private static int runApplet(Path cwd, String[] args) {

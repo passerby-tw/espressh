@@ -26,7 +26,8 @@ public record JBoxContext(
     PrintStream out,
     PrintStream err,
     boolean hostMode,
-    LineEditor lineEditor) implements FsContext {
+    LineEditor lineEditor,
+    FrontendLauncher frontendLauncher) implements FsContext {
   public JBoxContext(
       JvkSystem sys,
       Path cwd,
@@ -37,7 +38,7 @@ public record JBoxContext(
       PrintStream out,
       PrintStream err,
       boolean hostMode) {
-    this(sys, cwd, env, classpath, null, runtimeId, in, out, err, hostMode, null);
+    this(sys, cwd, env, classpath, null, runtimeId, in, out, err, hostMode, null, null);
   }
 
   public JBoxContext(
@@ -51,7 +52,22 @@ public record JBoxContext(
       PrintStream err,
       boolean hostMode,
       LineEditor lineEditor) {
-    this(sys, cwd, env, classpath, null, runtimeId, in, out, err, hostMode, lineEditor);
+    this(sys, cwd, env, classpath, null, runtimeId, in, out, err, hostMode, lineEditor, null);
+  }
+
+  public JBoxContext(
+      JvkSystem sys,
+      Path cwd,
+      Map<String, String> env,
+      List<Path> classpath,
+      Path distribution,
+      String runtimeId,
+      InputStream in,
+      PrintStream out,
+      PrintStream err,
+      boolean hostMode,
+      LineEditor lineEditor) {
+    this(sys, cwd, env, classpath, distribution, runtimeId, in, out, err, hostMode, lineEditor, null);
   }
 
   public JBoxContext {

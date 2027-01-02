@@ -78,6 +78,11 @@ public final class GuestJvkSystem extends JvkSystem {
         return bool(call("tryCloseTerminal"));
     }
 
+    /** Shell-only internal bridge for esh built-in awterm/xterm commands; not in jvk-api. */
+    public String openFrontend(String frontendId) {
+        return text(call("openFrontend", Objects.requireNonNull(frontendId, "frontendId")));
+    }
+
     @Override
     public boolean kill(long pid) {
         return bool(call("kill", pid));

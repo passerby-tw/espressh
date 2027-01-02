@@ -39,7 +39,24 @@ public final class JVK implements AutoCloseable {
   private final Path bootstrap;
   private final Frontend bootFrontend;
   private boolean initialCreationAttempted;
+  private volatile java.util.function.Function<String, String> frontendOpener;
   private volatile TerminalExecution initialTerminal;
+
+  void setFrontendOpener(java.util.function.Function<String, String> opener) {
+    this.frontendOpener = opener;
+  }
+
+  String openFrontend(long caller, String frontendId) {
+    var opener = frontendOpener;
+    if (opener == null) {
+      throw new KernelException(ErrorCode.CONFIG_ERROR, "Frontend launcher is not configured");
+    }
+    var process = processes.inspect(caller);
+    if (process.state() != ProcessState.RUNNING) {
+      throw new KernelException(ErrorCode.ACCESS_DENIED, "Caller is not running");
+    }
+    return opener.apply(frontendId);
+  }
 
   public record Frontend(
       boolean hostConsole,

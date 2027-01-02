@@ -252,17 +252,72 @@ public final class HostLauncher {
                 } else {
                     execution=kernel.startInit(launch);
                 }
-                execution.cleanupCompletion().get();
-                var outcome=execution.process().await();
-                var stopped=kernel.requestShutdown(java.time.Duration.ofSeconds(10)).get();
-                if(!stopped.complete())throw new KernelException(ErrorCode.TIMEOUT,"JVK shutdown unconfirmed: "+stopped.unconfirmed());
-                if(outcome.state()==ProcessState.EXITED)return outcome.exitCode();
-                diagnostics.println("INIT_FAILED: "+outcome.state()+" "+outcome.error()+" "+outcome.message());
-                if(execution.diagnosticCause()!=null)diagnostics.println("INIT_CAUSE: "+execution.diagnosticCause());
-                return outcome.state()==ProcessState.CANCELLED?137:1;
+                var shellArgv=new ArrayList<String>();
+                shellArgv.add(prepared.entryClass()+":esh");
+                var shellTemplate=new LaunchRequest("host",shellArgv,plan.cwd(),plan.environment(),List.of(plan.artifact()));
+                String browserProp=System.getProperty("espressh.frontend.browser","").trim();
+                Path browserPath=browserProp.isEmpty()?null:Path.of(browserProp);
+                boolean interactiveConsole=System.console()!=null||Boolean.getBoolean("espressh.frontend.xterm.interactive");
+                try(var frontends=new HostFrontendRegistry(kernel,prepared.hostJavaHome(),bootstrap,shellTemplate,diagnostics,browserPath,interactiveConsole)) {
+                    kernel.setFrontendOpener(frontends::open);
+                    startConfiguredFrontends(kernel,frontends,diagnostics);
+                    execution.cleanupCompletion().get();
+                    var outcome=execution.process().await();
+                    var stopped=kernel.requestShutdown(java.time.Duration.ofSeconds(10)).get();
+                    if(!stopped.complete())throw new KernelException(ErrorCode.TIMEOUT,"JVK shutdown unconfirmed: "+stopped.unconfirmed());
+                    if(outcome.state()==ProcessState.EXITED)return outcome.exitCode();
+                    diagnostics.println("INIT_FAILED: "+outcome.state()+" "+outcome.error()+" "+outcome.message());
+                    if(execution.diagnosticCause()!=null)diagnostics.println("INIT_CAUSE: "+execution.diagnosticCause());
+                    return outcome.state()==ProcessState.CANCELLED?137:1;
+                }
                 }
             }
         }
+    }
+
+    static void startConfiguredFrontends(JVK kernel, HostFrontendRegistry frontends, PrintStream diagnostics) {
+        String spec=System.getProperty("espressh.frontend","").trim();
+        if(spec.isEmpty()||spec.equalsIgnoreCase("console"))return;
+        List<String> requested=new ArrayList<>();
+        for(String part:spec.split(",")) {
+            String id=part.trim().toLowerCase(Locale.ROOT);
+            if(!id.isEmpty()&&!id.equals("console"))requested.add(id);
+        }
+        if(requested.isEmpty())return;
+        int windows;
+        try {
+            windows=Integer.parseInt(System.getProperty("espressh.frontend.windows","1"));
+            if(windows<=0)throw new NumberFormatException("must be positive");
+        } catch(NumberFormatException invalid) {
+            throw new KernelException(ErrorCode.CONFIG_ERROR,"Invalid espressh.frontend.windows");
+        }
+        // Wait briefly for initialTerminal when booting via jbox:init so PID 1 is ready.
+        long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while(kernel.initialTerminal()==null && System.nanoTime()<deadline) {
+            try { Thread.sleep(20); } catch(InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+        }
+        for(String id:requested) {
+            if(!"awterm".equals(id)&&!"xterm".equals(id)) {
+                diagnostics.println("FRONTEND_UNAVAILABLE: "+id+": Unsupported frontend provider");
+                continue;
+            }
+            if(!frontends.isAvailable(id)) {
+                diagnostics.println("FRONTEND_UNAVAILABLE: "+id+": Provider prerequisites are not available (Host Console preserved)");
+                continue;
+            }
+            try {
+                for(int i=0;i<windows;i++) {
+                    frontends.open(id);
+                }
+                break; // Explicit fallback order: stop after the first requested frontend succeeds.
+            } catch(KernelException failure) {
+                diagnostics.println(failure.getMessage());
+            }
+        }
+    }
+
+    static Path resolveAwtermDir(Path bootstrap) {
+        return HostFrontendRegistry.resolveAwtermDir(bootstrap);
     }
 
     private static int terminalLimit() {

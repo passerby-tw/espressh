@@ -1,0 +1,35 @@
+:root {
+  color-scheme: dark;
+  font: 14px system-ui, sans-serif;
+  background: #111418;
+  color: #e6edf3;
+}
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; }
+header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: .5rem 1rem;
+  background: #1c2128;
+  border-bottom: 1px solid #30363d;
+}
+#status { flex: 1; font-size: .9rem; color: #a9b9c9; }
+#confirm { background: #4d2d00; color: #ffd880; padding: .5rem 1rem; }
+#pair { margin: auto; padding: 2rem; max-width: 26rem; }
+#pair label { font-size: 1.4rem; font-weight: 600; }
+#pair p { line-height: 1.5; }
+#pair div { display: flex; flex-wrap: wrap; gap: .6rem; }
+#pairErr { min-height: 1.5em; color: #ff918d; }
+#code { flex: 1; font: 1rem monospace; }
+input, button {
+  background: #0d1117;
+  color: inherit;
+  border: 1px solid #495463;
+  padding: .55rem .85rem;
+  border-radius: .35rem;
+}
+button { cursor: pointer; }
+button:hover { border-color: #86baff; }
+button:disabled { opacity: .6; cursor: default; }
+#pairBtn { background: #9ad9ca; color: #112521; font-weight: 600; }
+#term { flex: 1; min-height: 0; overflow: hidden; padding: 8px; }

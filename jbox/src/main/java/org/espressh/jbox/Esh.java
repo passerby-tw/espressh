@@ -94,6 +94,21 @@ public final class Esh {
               }
             } else if (command.builtin().equals("runat --list")) {
               RuntimeView.display(sys.runtimeList(), state.runtimeId(), out);
+            } else if (command.builtin().equals("awterm") || command.builtin().equals("xterm")) {
+              if (command.words().size() != 1) {
+                throw new ShellException(
+                    ShellException.CONFIG_ERROR, "CONFIG_ERROR: Usage: " + command.builtin());
+              }
+              if (ctx.frontendLauncher() == null) {
+                throw new ShellException(
+                    ShellException.COMMAND_NOT_AVAILABLE,
+                    "Frontend launcher is unavailable in this session");
+              }
+              String summary = ctx.frontendLauncher().open(command.builtin());
+              if (summary != null && !summary.isBlank()) {
+                out.println(summary);
+                out.flush();
+              }
             } else {
               throw new ShellException(
                   ShellException.COMMAND_NOT_AVAILABLE, "Command not connected: " + text);

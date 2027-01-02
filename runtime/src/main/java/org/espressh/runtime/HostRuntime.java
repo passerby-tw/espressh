@@ -106,7 +106,8 @@ final class HostRuntime {
               out,
               err,
               true,
-              editor);
+              editor,
+              hostArgs.length > 0 && "esh".equals(hostArgs[0]) ? api.frontendLauncher() : null);
       return JBoxHost.run(hostArgs, ctx);
     } finally {
       if (editor != null) {

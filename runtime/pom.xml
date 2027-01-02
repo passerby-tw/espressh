@@ -8,6 +8,14 @@
     <version>0.29.0</version>
   </parent>
   <artifactId>espressh-runtime</artifactId>
+  <properties>
+    <xterm.version>5.5.0</xterm.version>
+    <xterm.addon.fit.version>0.10.0</xterm.addon.fit.version>
+    <xterm.js.sha256>1f991ac3b4b283ebf96e60ae23a00a52765dd3a2e46fa6fdda9f1aab032f7495</xterm.js.sha256>
+    <xterm.css.sha256>ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6</xterm.css.sha256>
+    <addon.fit.sha256>bdaefa370b1bfc42ee88d46fe6072400902a4d4b2d45cd93438dda9b23c97089</addon.fit.sha256>
+    <xterm.license.sha256>b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd</xterm.license.sha256>
+  </properties>
   <dependencies>
     <dependency>
       <groupId>org.espressh</groupId>
@@ -64,6 +72,102 @@
   <build>
     <finalName>espressh</finalName>
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>3.2.0</version>
+        <configuration>
+          <propertyPrefix>maven.</propertyPrefix>
+        </configuration>
+        <executions>
+          <execution>
+            <id>download-web-xterm</id>
+            <phase>generate-resources</phase>
+            <goals><goal>run</goal></goals>
+            <configuration>
+              <skip>${session.offline}</skip>
+              <target xmlns:unless="ant:unless" unless="xterm.assets.dir">
+                <property name="web.cache" location="${maven.settings.localRepository}/espressh/web"/>
+                <mkdir dir="${web.cache}"/>
+                <available file="${web.cache}/xterm.js" type="file" property="web.has.xterm.js"/>
+                <available file="${web.cache}/xterm.css" type="file" property="web.has.xterm.css"/>
+                <available file="${web.cache}/addon-fit.js" type="file" property="web.has.addon.fit"/>
+                <available file="${web.cache}/XTERM-LICENSE" type="file" property="web.has.xterm.license"/>
+                <get src="https://cdn.jsdelivr.net/npm/@xterm/xterm@${xterm.version}/lib/xterm.js"
+                     dest="${web.cache}/xterm.js" maxtime="120" quiet="true"
+                     unless:set="web.has.xterm.js"/>
+                <get src="https://cdn.jsdelivr.net/npm/@xterm/xterm@${xterm.version}/css/xterm.css"
+                     dest="${web.cache}/xterm.css" maxtime="120" quiet="true"
+                     unless:set="web.has.xterm.css"/>
+                <get src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@${xterm.addon.fit.version}/lib/addon-fit.js"
+                     dest="${web.cache}/addon-fit.js" maxtime="120" quiet="true"
+                     unless:set="web.has.addon.fit"/>
+                <get src="https://cdn.jsdelivr.net/npm/@xterm/xterm@${xterm.version}/LICENSE"
+                     dest="${web.cache}/XTERM-LICENSE" maxtime="120" quiet="true"
+                     unless:set="web.has.xterm.license"/>
+              </target>
+            </configuration>
+          </execution>
+          <execution>
+            <id>bundle-web-xterm</id>
+            <phase>generate-resources</phase>
+            <goals><goal>run</goal></goals>
+            <configuration>
+              <target xmlns:if="ant:if">
+                <condition property="web.src" value="${xterm.assets.dir}">
+                  <isset property="xterm.assets.dir"/>
+                </condition>
+                <condition property="web.src" value="${maven.settings.localRepository}/espressh/web">
+                  <and>
+                    <available file="${maven.settings.localRepository}/espressh/web/xterm.js" type="file"/>
+                    <available file="${maven.settings.localRepository}/espressh/web/xterm.css" type="file"/>
+                    <available file="${maven.settings.localRepository}/espressh/web/addon-fit.js" type="file"/>
+                    <available file="${maven.settings.localRepository}/espressh/web/XTERM-LICENSE" type="file"/>
+                  </and>
+                </condition>
+                <condition property="web.src" value="${maven.settings.localRepository}/truffleshell/web">
+                  <and>
+                    <available file="${maven.settings.localRepository}/truffleshell/web/xterm.js" type="file"/>
+                    <available file="${maven.settings.localRepository}/truffleshell/web/xterm.css" type="file"/>
+                    <available file="${maven.settings.localRepository}/truffleshell/web/addon-fit.js" type="file"/>
+                    <available file="${maven.settings.localRepository}/truffleshell/web/XTERM-LICENSE" type="file"/>
+                  </and>
+                </condition>
+                <fail message="xterm assets unavailable. Build online first or set -Dxterm.assets.dir to a local directory containing xterm.js, xterm.css, addon-fit.js, and XTERM-LICENSE.">
+                  <condition>
+                    <not><isset property="web.src"/></not>
+                  </condition>
+                </fail>
+                <checksum file="${web.src}/xterm.js" algorithm="SHA-256" property="actual.xterm.js.sha256"/>
+                <fail message="xterm.js SHA-256 mismatch: ${web.src}/xterm.js">
+                  <condition><not><equals arg1="${actual.xterm.js.sha256}" arg2="${xterm.js.sha256}"/></not></condition>
+                </fail>
+                <checksum file="${web.src}/xterm.css" algorithm="SHA-256" property="actual.xterm.css.sha256"/>
+                <fail message="xterm.css SHA-256 mismatch: ${web.src}/xterm.css">
+                  <condition><not><equals arg1="${actual.xterm.css.sha256}" arg2="${xterm.css.sha256}"/></not></condition>
+                </fail>
+                <checksum file="${web.src}/addon-fit.js" algorithm="SHA-256" property="actual.addon.fit.sha256"/>
+                <fail message="addon-fit.js SHA-256 mismatch: ${web.src}/addon-fit.js">
+                  <condition><not><equals arg1="${actual.addon.fit.sha256}" arg2="${addon.fit.sha256}"/></not></condition>
+                </fail>
+                <checksum file="${web.src}/XTERM-LICENSE" algorithm="SHA-256" property="actual.xterm.license.sha256"/>
+                <fail message="XTERM-LICENSE SHA-256 mismatch: ${web.src}/XTERM-LICENSE">
+                  <condition><not><equals arg1="${actual.xterm.license.sha256}" arg2="${xterm.license.sha256}"/></not></condition>
+                </fail>
+                <mkdir dir="${project.build.outputDirectory}/META-INF/espressh/web/vendor"/>
+                <copy todir="${project.build.outputDirectory}/META-INF/espressh/web/vendor" overwrite="true">
+                  <fileset dir="${web.src}">
+                    <include name="xterm.js"/>
+                    <include name="xterm.css"/>
+                    <include name="addon-fit.js"/>
+                    <include name="XTERM-LICENSE"/>
+                  </fileset>
+                </copy>
+              </target>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>

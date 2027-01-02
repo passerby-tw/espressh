@@ -114,6 +114,26 @@ In `HostRuntime` mode, `esh` selects a `LineEditor` at boot through `LineEditorP
 - **Optional JLine line editor (`jvk-mod-jline`)**: Loaded automatically from `lib/jvk-mod-jline-*.jar` (using pure-Java `jline-terminal` and `jline-reader` only, excluding `jline-native` and `jline-builtins`), providing in-memory command history and line editing with strict single-line foreground handoff.
 - **Built-in fallback (`ShellLineEditor`) and JLine-less distribution**: Used automatically when `-Despressh.lineeditor=none` (or `shell`) is passed at startup, or when `lib/jvk-mod-jline-*.jar` (and `lib/jline-*.jar`) are removed from `lib/`. All built-in `jbox` utilities are zero-dependency pure Java NIO and run identically without any JLine JAR present.
 
+### Optional Terminal Frontends (`AWTerm` Sidecar & `xterm` Web)
+
+Espressh Core stays headless (`-Djava.awt.headless=true`) with zero UI/AWT/Kotlin dependencies in `espressh.jar` or `lib/`. Optional terminal frontends can be started either at boot via `-Despressh.frontend` (supports an explicit comma-separated fallback order such as `awterm,xterm`) or interactively from `esh>` via the built-in `awterm` and `xterm` commands (delegated through JVK's shell-only Host bridge; ordinary JVPs never gain OS process or socket capabilities):
+
+- **`awterm` (Host Mode Sidecar)**: Lazily launches a single out-of-process `AWTerm` JVM to multiplex N windows over `127.0.0.1:0` authenticated by a one-time 32-byte token sent strictly via child `stdin`. Assemble the optional `share/awterm/` directory after building both repositories with `scripts/assemble-desktop.sh <espressh-repo> <awterm-repo> <output-dir>` (defaults to `share/awterm/`, with `AWTerm/` legacy fallback, or override via `-Despressh.frontend.awterm.dir=<path>`). If absent, Host Console remains available and `FRONTEND_UNAVAILABLE` is reported.
+- **`xterm` (Local Web Frontend)**: Open the printed `XTERM_URL` manually or set `-Despressh.frontend.browser=/absolute/path/to/chromium` for a standalone browser window. Each `xterm` command prints a new one-time code on the Host Console. You can open several tabs at the same URL and enter the codes in any order. Each code expires after two minutes. Up to 64 codes can be pending at once.
+
+The web server listens on an ephemeral port at `127.0.0.1` and checks the request host and origin. A wrong guess counts toward the five-attempt limit for each pending code it was checked against. Opening another window does not reset that limit. Pairing sets an `HttpOnly`, `SameSite=Strict` cookie. Each tab needs a single-use WebSocket ticket before it can allocate a VT.
+
+Maven downloads the browser assets into `${settings.localRepository}/espressh/web` and verifies their SHA-256 checksums before bundling them in `espressh.jar`. To skip all browser asset downloads in either online or offline builds, supply `-Dxterm.assets.dir=/path/to/vendor` with [all four files](runtime/src/main/resources/META-INF/espressh/web/vendor/README.md). Runtime use requires no CDN or npm.
+
+```sh
+# Example: headless Core + interactive esh> awterm / xterm commands
+java -Djava.awt.headless=true -Despressh.hostruntime=true -jar espressh.jar
+
+# Example: open frontend automatically at boot
+java -Djava.awt.headless=true -Despressh.hostruntime=true -Despressh.frontend=xterm -jar runtime/target/espressh.jar
+java -Djava.awt.headless=true -Despressh.hostruntime=true -Despressh.frontend=awterm -Despressh.frontend.windows=2 -jar espressh.jar
+```
+
 ### Optional Host startup cache
 
 Use the Host JDK's Leyden AOT cache to reuse class linking and method profiles from a training run. Run the commands below in the Host shell, from the repository root. During training, run representative commands and Java applications in `esh`, then enter `exit` and confirm shutdown so the JVM can write the cache.
@@ -248,6 +268,7 @@ Unread input stays in the terminal queue when the foreground changes. Each `esh`
 | `top -b -n 1` | Print one process snapshot |
 | `kill <PID>` | Stop a managed process |
 | `runat --list` | List available guest runtime selections |
+| `awterm`, `xterm` | Open an `AWTerm` sidecar window or local `xterm` web terminal via JVK's Host frontend bridge |
 | `exit` | Leave the current shell |
 | `shutdown` | Request coordinated shutdown of Espressh and all managed programs |
 

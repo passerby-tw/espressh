@@ -277,6 +277,15 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
                 requestShutdown();
                 return null;
               };
+      case "openFrontend" ->
+          (ProxyExecutable)
+              a -> {
+                requireOne(a);
+                if (!a[0].isString()) {
+                  throw new IllegalArgumentException("CONFIG_ERROR: frontend id must be a string");
+                }
+                return openFrontend(a[0].asString());
+              };
       case "openPipe" ->
           (ProxyExecutable)
               a -> {
@@ -396,7 +405,8 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
               "runApplet",
               "terminalState",
               "tryCloseTerminal",
-              "requestShutdown"
+              "requestShutdown",
+              "openFrontend"
             };
   }
 
@@ -423,7 +433,8 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
                     "runApplet",
                     "terminalState",
                     "tryCloseTerminal",
-                    "requestShutdown")
+                    "requestShutdown",
+                    "openFrontend")
                 .contains(name);
   }
 
@@ -461,6 +472,21 @@ public final class JvkProcessApi implements ProxyObject, AutoCloseable {
       throw denied("Shutdown capability not granted");
     }
     kernel.requestShutdown(java.time.Duration.ofSeconds(10));
+  }
+
+  String openFrontend(String frontendId) {
+    authorize();
+    if (!shellCaller || kernel == null) {
+      throw denied("Frontend launcher is only granted to esh");
+    }
+    return kernel.openFrontend(caller, frontendId);
+  }
+
+  org.espressh.jbox.FrontendLauncher frontendLauncher() {
+    if (!shellCaller || kernel == null) {
+      return null;
+    }
+    return this::openFrontend;
   }
 
   private synchronized void authorize() {

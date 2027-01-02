@@ -89,6 +89,8 @@ public final class JlineLineEditorProvider implements LineEditorProvider {
     reader.option(LineReader.Option.DISABLE_EVENT_EXPANSION, true);
     KeyMap<org.jline.reader.Binding> main = reader.getKeyMaps().get(LineReader.MAIN);
     if (main != null) {
+      // VTS echoes the erase, but leaves BS and DEL in stdin for the editor.
+      main.bind(new Reference(LineReader.BACKWARD_DELETE_CHAR), "\b", "\u007f");
       main.unbind("\u0004");
       // Ensure Ctrl-D is an inert no-op rather than synthesising EOF.
       main.bind(new Reference("redisplay"), "\u0004");

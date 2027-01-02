@@ -84,6 +84,16 @@ class JlineLineEditorValidationTest {
   }
 
   @Test
+  void terminalEraseEditsSubmittedLineWithoutReadingAhead() throws Exception {
+    GuardedInput input = new GuardedInput("echo AB\bC\u007fD\rnext\n");
+    try (LineEditor editor = new JlineLineEditorProvider().create(
+        input, new GuardedOutput(), LineEditor.OptionalLfConsumer.forStream(input))) {
+      assertEquals("echo AD", editor.readLine("esh> "));
+      assertEquals("next\n", input.remaining());
+    }
+  }
+
+  @Test
   void lineByLineHandoffPreservesUnreadBytesForLfAndCrlf() throws Exception {
     JlineLineEditorProvider provider = new JlineLineEditorProvider();
 

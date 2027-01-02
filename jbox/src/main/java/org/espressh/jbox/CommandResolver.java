@@ -66,7 +66,7 @@ final class CommandResolver {
     }
 
     private static final String JAVA_HOME_OPTION = "--java.JavaHome=";
-    private static final Set<String> BUILTINS = Set.of("cd", "set", "export", "alias", "exit", "kill");
+    private static final Set<String> BUILTINS = Set.of("cd", "set", "export", "alias", "exit", "kill", "awterm", "xterm");
     private static final Set<String> LIFECYCLE_TARGETS = Set.of("esh", "init", "shutdown");
 
     public Command resolve(String line, ShellState shell) {
