@@ -256,7 +256,11 @@ public final class HostLauncher {
                 shellArgv.add(prepared.entryClass()+":esh");
                 var shellTemplate=new LaunchRequest("host",shellArgv,plan.cwd(),plan.environment(),List.of(plan.artifact()));
                 String browserProp=System.getProperty("espressh.frontend.browser","").trim();
-                Path browserPath=browserProp.isEmpty()?null:Path.of(browserProp);
+                Path browserPath = switch (browserProp) {
+                    case "" -> org.espressh.runtime.frontend.XtermFrontendProvider.desktopBrowser();
+                    case "manual" -> null;
+                    default -> Path.of(browserProp);
+                };
                 boolean interactiveConsole=System.console()!=null||Boolean.getBoolean("espressh.frontend.xterm.interactive");
                 try(var frontends=new HostFrontendRegistry(kernel,prepared.hostJavaHome(),bootstrap,shellTemplate,diagnostics,browserPath,interactiveConsole)) {
                     kernel.setFrontendOpener(frontends::open);

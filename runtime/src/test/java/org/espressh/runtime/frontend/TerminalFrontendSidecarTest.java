@@ -559,6 +559,100 @@ final class TerminalFrontendSidecarTest {
 
   // ---- F3/F4 Xterm Web Frontend Security & Lifecycle Tests ----
 
+  @Test
+  void browserOpensOnceAndRoutesLaterRequestsToThePage(@TempDir Path tmp) throws Exception {
+    var console = new ByteArrayOutputStream();
+    Path browser = tmp.resolve("browser");
+    var keepAliveOut = new java.io.PipedOutputStream();
+    var keepAliveIn = new java.io.PipedInputStream(keepAliveOut);
+    FrontendHost liveHost =
+        new FrontendHost() {
+          private final AtomicLong seq = new AtomicLong(100L);
+
+          @Override
+          public AttachedTerminal openTerminal(int columns, int rows) {
+            long id = seq.getAndIncrement();
+            return new AttachedTerminal(
+                id,
+                id,
+                id,
+                new org.espressh.vts.FrontendIo() {
+                  @Override
+                  public OutputStream input() {
+                    return OutputStream.nullOutputStream();
+                  }
+
+                  @Override
+                  public InputStream output() {
+                    return keepAliveIn;
+                  }
+
+                  @Override
+                  public void interrupt() {}
+
+                  @Override
+                  public void resize(int columns, int rows) {}
+                });
+          }
+
+          @Override
+          public VirtualTerminalService.CloseIntent requestClose(long frontendId) {
+            return new VirtualTerminalService.CloseIntent(
+                0L, frontendId, VirtualTerminalService.CloseResult.STOP_FOREGROUND, List.of());
+          }
+
+          @Override
+          public void completeNormalClose(VirtualTerminalService.CloseIntent intent) {}
+
+          @Override
+          public void decideClose(VirtualTerminalService.CloseIntent intent, boolean shutdown) {}
+
+          @Override
+          public void frontendLost(long frontendId) {}
+        };
+    try (keepAliveOut;
+        keepAliveIn;
+        var provider = new XtermFrontendProvider(liveHost, new PrintStream(console), true, browser)) {
+      assertThrows(IOException.class, () -> provider.openWindow("Web", 80, 24));
+      assertEquals(0, console.size());
+      Files.createSymbolicLink(browser, Path.of("/usr/bin/true"));
+      String first = openWebWindow(provider, console);
+      Files.delete(browser);
+      String second = openWebWindow(provider, console);
+      HttpResp paired = pair(provider, first);
+      int port = provider.boundPort();
+      String authority = "127.0.0.1:" + port;
+      String origin = "http://" + authority;
+      String cookie = paired.setCookie.split(";")[0];
+      HttpResp ticket = httpRaw(port, "POST", "/api/ws-ticket", authority, origin, cookie, "");
+      try (var ws = WsClient.connect(port, origin)) {
+        ws.sendText("{\"type\":\"auth\",\"ticket\":\"" + extractJson(ticket.body, "ticket") + "\"}");
+        assertTrue(ws.readText().contains("ready"));
+        // Pre-connect second request is converted to an auto-connect tab (no second pairing needed).
+        String secondTabMsg = ws.readText();
+        assertTrue(secondTabMsg.contains("\"new_tab\"") && secondTabMsg.contains("\"auto\":true"));
+        assertEquals(401, pair(provider, second).status, "Converted pre-connect code must be consumed");
+
+        // Third request while connected opens an auto-connect tab without emitting a new pairing code.
+        console.reset();
+        provider.openWindow("Web", 80, 24);
+        String thirdConsole = console.toString(StandardCharsets.UTF_8);
+        assertTrue(thirdConsole.contains("XTERM_TAB_OPENED:"), "Expected XTERM_TAB_OPENED: " + thirdConsole);
+        assertFalse(thirdConsole.contains("XTERM_PAIRING_CODE:"), "Connected browser must not ask for new code");
+        String thirdTabMsg = ws.readText();
+        assertTrue(thirdTabMsg.contains("\"new_tab\"") && thirdTabMsg.contains("\"auto\":true"));
+
+        // Existing paired cookie can obtain tickets for second and third tabs, but NOT a 4th unauthorized tab.
+        assertEquals(200, httpRaw(port, "POST", "/api/ws-ticket", authority, origin, cookie, "").status);
+        assertEquals(200, httpRaw(port, "POST", "/api/ws-ticket", authority, origin, cookie, "").status);
+        assertEquals(403, httpRaw(port, "POST", "/api/ws-ticket", authority, origin, cookie, "").status);
+      }
+      // Once all browser terminals disconnect, the session cookie is revoked (next openWindow re-pairs).
+      waitUntil(() -> provider.activeSessionCount() == 0, 5_000, "WebSocket session should close");
+      assertEquals(401, httpRaw(port, "POST", "/api/ws-ticket", authority, origin, cookie, "").status);
+    }
+  }
+
   private static String openWebWindow(XtermFrontendProvider provider, ByteArrayOutputStream console)
       throws IOException {
     console.reset();

@@ -47,9 +47,7 @@ import org.espressh.core.VirtualTerminalService;
  *       Origin: http://127.0.0.1:<port>} on state-changing POSTs and WebSocket handshakes.
  *   <li>Issues single-use WebSocket tickets via authenticated {@code POST /api/ws-ticket}; verifies
  *       the ticket in the first WebSocket message before allocating any VT.
- *   <li>Optional trusted Chromium launch ({@code --app=http://127.0.0.1:<port>/}) only from an
- *       explicit absolute executable path; never invokes shell/PATH launchers and never kills
- *       shared browser processes on shutdown.
+ *   <li>The Host delegates URLs to the desktop browser. The browser owns its process lifetime.
  * </ul>
  */
 public final class XtermFrontendProvider implements FrontendProvider {
@@ -80,6 +78,7 @@ public final class XtermFrontendProvider implements FrontendProvider {
   private final Object authLock = new Object();
   private final AtomicLong nextSessionId = new AtomicLong(1L);
   private final ConcurrentHashMap<String, Long> httpSessions = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, AtomicInteger> sessionCredits = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, TicketRecord> wsTickets = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<Long, WsSession> activeWsSessions = new ConcurrentHashMap<>();
 
@@ -107,14 +106,21 @@ public final class XtermFrontendProvider implements FrontendProvider {
 
   private static final class WsSession {
     final long id;
+    final String sessionToken;
     final Socket socket;
     final OutputStream out;
     final FrontendHost.AttachedTerminal attached;
     final AtomicBoolean finished = new AtomicBoolean();
     volatile VirtualTerminalService.CloseIntent pendingIntent;
 
-    WsSession(long id, Socket socket, OutputStream out, FrontendHost.AttachedTerminal attached) {
+    WsSession(
+        long id,
+        String sessionToken,
+        Socket socket,
+        OutputStream out,
+        FrontendHost.AttachedTerminal attached) {
       this.id = id;
+      this.sessionToken = sessionToken;
       this.socket = socket;
       this.out = out;
       this.attached = attached;
@@ -190,19 +196,63 @@ public final class XtermFrontendProvider implements FrontendProvider {
   }
 
   @Override
-  public long openWindow(String title, int cols, int rows) throws IOException {
+  public synchronized long openWindow(String title, int cols, int rows) throws IOException {
     if (!interactiveConsole) {
       throw new IOException(
           "Interactive Host Console is required to display one-time xterm pairing code");
     }
     ensureServerStarted();
-    String code = issueNewPairingCode();
     String url = baseUrl();
+    if (trustedBrowserPath != null) {
+      WsSession target = activeWsSessions.values().stream()
+          .filter(session -> !session.finished.get() && httpSessions.containsKey(session.sessionToken))
+          .findFirst().orElse(null);
+      if (target != null) {
+        AtomicInteger credits = sessionCredits.get(target.sessionToken);
+        if (credits != null && grantCredit(credits)) {
+          try {
+            sendWsText(target.out, "{\"type\":\"new_tab\",\"auto\":true}");
+            consoleOut.println("XTERM_TAB_OPENED: " + url);
+            consoleOut.flush();
+            return 0L;
+          } catch (IOException staleSocket) {
+            credits.decrementAndGet();
+          }
+        }
+      }
+    }
+    String code = issueNewPairingCode();
+    try {
+      if (trustedBrowserPath != null && nowMillis.getAsLong() >= awaitingBrowserUntil) {
+        launchBrowser(url);
+        awaitingBrowserUntil = nowMillis.getAsLong() + pairTtlMs;
+      }
+    } catch (IOException failure) {
+      synchronized (authLock) {
+        pairingCodes.remove(findPairingCode(code.getBytes(StandardCharsets.US_ASCII)));
+      }
+      throw failure;
+    }
     consoleOut.println("XTERM_URL: " + url);
     consoleOut.println("XTERM_PAIRING_CODE: " + code + " (valid once, expires in " + (pairTtlMs / 1000) + "s)");
     consoleOut.flush();
-    maybeLaunchTrustedBrowser(url);
     return 0L;
+  }
+
+  private static boolean grantCredit(AtomicInteger credits) {
+    while (true) {
+      int cur = credits.get();
+      if (cur >= MAX_PAIRING_CODES) return false;
+      if (credits.compareAndSet(cur, cur + 1)) return true;
+    }
+  }
+
+  private static boolean consumeCredit(AtomicInteger credits) {
+    while (true) {
+      int cur = credits.get();
+      if (cur <= 0) return false;
+      if (credits.compareAndSet(cur, cur - 1)) return true;
+    }
   }
 
   @Override
@@ -279,30 +329,50 @@ public final class XtermFrontendProvider implements FrontendProvider {
       RANDOM.nextBytes(rawSid);
       String sid = HEX.formatHex(rawSid);
       httpSessions.put(sid, now);
+      sessionCredits.put(sid, new AtomicInteger(1));
       return sid;
     }
   }
 
-  private void maybeLaunchTrustedBrowser(String url) {
-    if (trustedBrowserPath == null) return;
-    if (!trustedBrowserPath.isAbsolute()
-        || !Files.isRegularFile(trustedBrowserPath)
+  private long awaitingBrowserUntil;
+  private static final Path GIO = Path.of("/usr/bin/gio");
+  private static final Path MAC_OPEN = Path.of("/usr/bin/open");
+
+  public static Path desktopBrowser() {
+    return System.getProperty("os.name").startsWith("Mac") ? MAC_OPEN : GIO;
+  }
+
+  private void launchBrowser(String url) throws IOException {
+    if (!trustedBrowserPath.isAbsolute() || !Files.isRegularFile(trustedBrowserPath)
         || !Files.isExecutable(trustedBrowserPath)) {
-      consoleOut.println(
-          "XTERM_BROWSER_IGNORED: browser path is not an executable absolute file: "
-              + trustedBrowserPath);
-      return;
+      throw new IOException("Browser launcher unavailable: " + trustedBrowserPath);
     }
+    boolean desktop = trustedBrowserPath.equals(desktopBrowser());
+    ProcessBuilder command;
+    if (desktop && trustedBrowserPath.equals(GIO)) {
+      if (System.getenv("DISPLAY") == null && System.getenv("WAYLAND_DISPLAY") == null) {
+        throw new IOException("No graphical desktop for the default browser");
+      }
+      command = new ProcessBuilder(GIO.toString(), "open", url);
+    } else if (desktop) {
+      command = new ProcessBuilder(MAC_OPEN.toString(), url);
+    } else {
+      command = new ProcessBuilder(trustedBrowserPath.toString(), "--app=" + url);
+    }
+    Process launcher = command.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
     try {
-      // Launch Chromium/Edge/Chrome in standalone app mode; URL carries NO credentials.
-      // Ignore premature exit (Chromium hands off to existing browser process).
-      new ProcessBuilder(trustedBrowserPath.toString(), "--app=" + url)
-          .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-          .redirectError(ProcessBuilder.Redirect.DISCARD)
-          .start();
-    } catch (IOException launchFailed) {
-      consoleOut.println(
-          "XTERM_BROWSER_LAUNCH_FAILED: " + launchFailed.getMessage() + " (open " + url + " manually)");
+      // Desktop launchers acknowledge the request. A directly configured browser may stay alive.
+      if (launcher.waitFor(desktop ? 5000 : 250, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+        if (launcher.exitValue() != 0) throw new IOException("Browser launch failed (exit " + launcher.exitValue() + ")");
+      } else if (desktop) {
+        launcher.destroy();
+        throw new IOException("Default browser launcher timed out");
+      }
+    } catch (InterruptedException interrupted) {
+      if (desktop) launcher.destroy();
+      Thread.currentThread().interrupt();
+      throw new IOException("Browser launch interrupted", interrupted);
     }
   }
 
@@ -439,6 +509,17 @@ public final class XtermFrontendProvider implements FrontendProvider {
           out, 401, "Unauthorized", "application/json", "{\"error\":\"Authentication required\"}", null);
       return;
     }
+    AtomicInteger credits = sessionCredits.get(sid);
+    if (credits == null || !consumeCredit(credits)) {
+      writeHttpResponse(
+          out,
+          403,
+          "Forbidden",
+          "application/json",
+          "{\"error\":\"No authorized terminal window pending\"}",
+          null);
+      return;
+    }
     byte[] rawTicket = new byte[32];
     RANDOM.nextBytes(rawTicket);
     String ticket = HEX.formatHex(rawTicket);
@@ -491,9 +572,32 @@ public final class XtermFrontendProvider implements FrontendProvider {
       socket.setSoTimeout(0);
       long sid = nextSessionId.getAndIncrement();
       FrontendHost.AttachedTerminal attached = host.openTerminal(cols, rows);
-      session = new WsSession(sid, socket, out, attached);
-      activeWsSessions.put(sid, session);
-      sendWsText(out, "{\"type\":\"ready\",\"sessionId\":" + sid + "}");
+      session = new WsSession(sid, record.sessionToken(), socket, out, attached);
+      synchronized (this) {
+        if (closed) return;
+        boolean firstPage = awaitingBrowserUntil != 0;
+        awaitingBrowserUntil = 0;
+        activeWsSessions.put(sid, session);
+        sendWsText(out, "{\"type\":\"ready\",\"sessionId\":" + sid + "}");
+        if (firstPage && trustedBrowserPath != null) {
+          int pending = 0;
+          synchronized (authLock) {
+            long now = nowMillis.getAsLong();
+            for (PairingCode code : pairingCodes) {
+              if (code.expiresAt > now && code.attemptsLeft > 0) {
+                code.attemptsLeft = 0;
+                pending++;
+              }
+            }
+          }
+          AtomicInteger credits = sessionCredits.get(record.sessionToken());
+          for (int i = 0; i < pending; i++) {
+            if (credits != null && grantCredit(credits)) {
+              sendWsText(out, "{\"type\":\"new_tab\",\"auto\":true}");
+            }
+          }
+        }
+      }
       startWsOutputPump(session);
 
       while (!closed && !session.finished.get()) {
@@ -513,7 +617,13 @@ public final class XtermFrontendProvider implements FrontendProvider {
       // Connection closed or failed.
     } finally {
       if (session != null) {
-        activeWsSessions.remove(session.id, session);
+        synchronized (this) {
+          activeWsSessions.remove(session.id, session);
+          if (trustedBrowserPath != null && activeWsSessions.isEmpty()) {
+            httpSessions.remove(session.sessionToken);
+            sessionCredits.remove(session.sessionToken);
+          }
+        }
         if (session.finished.compareAndSet(false, true)) {
           host.frontendLost(session.attached.frontendId());
         }
@@ -656,6 +766,7 @@ public final class XtermFrontendProvider implements FrontendProvider {
     synchronized (authLock) {
       pairingCodes.clear();
       httpSessions.clear();
+      sessionCredits.clear();
     }
     wsTickets.clear();
     // Never kill shared browser processes.

@@ -11,6 +11,9 @@
   <script defer src="/terminal.js"></script>
 </head>
 <body>
+  <nav id="tabs" aria-label="Terminals"></nav>
+  <template id="panel">
+  <section>
   <header>
     <strong>Espressh</strong>
     <span id="status" role="status">Pairing required</span>
@@ -31,5 +34,7 @@
     <p id="pairErr" role="alert"></p>
   </form>
   <main id="term" aria-label="Terminal" hidden></main>
+  </section>
+  </template>
 </body>
 </html>
