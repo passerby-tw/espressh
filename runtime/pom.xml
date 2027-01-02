@@ -285,6 +285,11 @@
   <profiles>
     <profile>
       <id>awterm</id>
+      <activation>
+        <property>
+          <name>!awterm.dist.dir</name>
+        </property>
+      </activation>
       <repositories>
         <repository>
           <id>jitpack.io</id>
