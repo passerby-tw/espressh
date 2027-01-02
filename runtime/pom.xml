@@ -15,6 +15,10 @@
     <xterm.css.sha256>ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6</xterm.css.sha256>
     <addon.fit.sha256>bdaefa370b1bfc42ee88d46fe6072400902a4d4b2d45cd93438dda9b23c97089</addon.fit.sha256>
     <xterm.license.sha256>b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd</xterm.license.sha256>
+    <awterm.groupId>com.github.passerby-tw</awterm.groupId>
+    <awterm.artifactId>AWTerm</awterm.artifactId>
+    <awterm.version>v0.29.1</awterm.version>
+    <awterm.lib.artifacts>jediterm-core,jediterm-ui,kotlin-stdlib,slf4j-api,annotations</awterm.lib.artifacts>
   </properties>
   <dependencies>
     <dependency>
@@ -166,6 +170,38 @@
               </target>
             </configuration>
           </execution>
+          <execution>
+            <id>bundle-awterm-local</id>
+            <phase>prepare-package</phase>
+            <goals><goal>run</goal></goals>
+            <configuration>
+              <target xmlns:if="ant:if">
+                <fail message="awterm.dist.dir must contain awterm.jar and lib/: ${awterm.dist.dir}" if:set="awterm.dist.dir">
+                  <condition>
+                    <not>
+                      <and>
+                        <available file="${awterm.dist.dir}/awterm.jar" type="file"/>
+                        <available file="${awterm.dist.dir}/lib" type="dir"/>
+                      </and>
+                    </not>
+                  </condition>
+                </fail>
+                <mkdir dir="${project.build.directory}/share/awterm/api" if:set="awterm.dist.dir"/>
+                <mkdir dir="${project.build.directory}/share/awterm/lib" if:set="awterm.dist.dir"/>
+                <copy file="${awterm.dist.dir}/awterm.jar"
+                      tofile="${project.build.directory}/share/awterm/awterm.jar"
+                      overwrite="true" if:set="awterm.dist.dir"/>
+                <copy file="${project.basedir}/../jvk-api/target/jvk-api-${project.version}.jar"
+                      tofile="${project.build.directory}/share/awterm/api/jvk-api.jar"
+                      overwrite="true" if:set="awterm.dist.dir"/>
+                <copy todir="${project.build.directory}/share/awterm/lib" overwrite="true" if:set="awterm.dist.dir">
+                  <fileset dir="${awterm.dist.dir}/lib">
+                    <include name="*.jar"/>
+                  </fileset>
+                </copy>
+              </target>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
       <plugin>
@@ -246,4 +282,93 @@
       </plugin>
     </plugins>
   </build>
+  <profiles>
+    <profile>
+      <id>awterm</id>
+      <repositories>
+        <repository>
+          <id>jitpack.io</id>
+          <url>https://jitpack.io</url>
+        </repository>
+        <repository>
+          <id>jetbrains-dependencies</id>
+          <url>https://packages.jetbrains.team/maven/p/ij/intellij-dependencies</url>
+        </repository>
+      </repositories>
+      <dependencies>
+        <dependency>
+          <groupId>${awterm.groupId}</groupId>
+          <artifactId>${awterm.artifactId}</artifactId>
+          <version>${awterm.version}</version>
+          <scope>provided</scope>
+          <exclusions>
+            <exclusion>
+              <groupId>com.github.passerby-tw.espressh</groupId>
+              <artifactId>jvk-api</artifactId>
+            </exclusion>
+          </exclusions>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-dependency-plugin</artifactId>
+            <version>3.8.1</version>
+            <executions>
+              <execution>
+                <id>copy-awterm-jar</id>
+                <phase>prepare-package</phase>
+                <goals><goal>copy</goal></goals>
+                <configuration>
+                  <artifactItems>
+                    <artifactItem>
+                      <groupId>${awterm.groupId}</groupId>
+                      <artifactId>${awterm.artifactId}</artifactId>
+                      <version>${awterm.version}</version>
+                      <outputDirectory>${project.build.directory}/share/awterm</outputDirectory>
+                      <destFileName>awterm.jar</destFileName>
+                      <overWrite>true</overWrite>
+                    </artifactItem>
+                  </artifactItems>
+                </configuration>
+              </execution>
+              <execution>
+                <id>copy-awterm-lib</id>
+                <phase>prepare-package</phase>
+                <goals><goal>copy-dependencies</goal></goals>
+                <configuration>
+                  <outputDirectory>${project.build.directory}/share/awterm/lib</outputDirectory>
+                  <includeScope>provided</includeScope>
+                  <includeTypes>jar</includeTypes>
+                  <includeArtifactIds>${awterm.lib.artifacts}</includeArtifactIds>
+                  <overWriteReleases>false</overWriteReleases>
+                  <overWriteSnapshots>true</overWriteSnapshots>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-antrun-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>copy-awterm-jvk-api</id>
+                <phase>prepare-package</phase>
+                <goals><goal>run</goal></goals>
+                <configuration>
+                  <target>
+                    <mkdir dir="${project.build.directory}/share/awterm/api"/>
+                    <copy file="${project.basedir}/../jvk-api/target/jvk-api-${project.version}.jar"
+                          tofile="${project.build.directory}/share/awterm/api/jvk-api.jar"
+                          overwrite="true"/>
+                  </target>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>
